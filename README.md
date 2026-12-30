@@ -11,7 +11,7 @@
 [![Release](https://img.shields.io/github/v/release/HITYGX/opendive?style=flat-square&color=0A84FF)](https://github.com/HITYGX/opendive/releases/latest)
 [![macOS](https://img.shields.io/badge/macOS-14%2B-111111?style=flat-square&logo=apple)](https://www.apple.com/macos/)
 [![Swift](https://img.shields.io/badge/Swift-5.10%2B-F05138?style=flat-square&logo=swift&logoColor=white)](https://www.swift.org/)
-[![License](https://img.shields.io/badge/License-MIT--NC-orange?style=flat-square)](LICENSE)
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red?style=flat-square)](LICENSE)
 
 </div>
 
@@ -71,4 +71,4 @@ flowchart LR
 
 ## 许可协议
 
-本项目基于 **[MIT-NC](LICENSE)**（非商业许可）发布：允许个人使用、学习研究与非商业分发，商业用途需事先获得书面授权。
+本项目采用 **[MIT + No Capture License (MITNC-1.1)](LICENSE)** 发布：对非排除方保留完整 MIT 权限（含自由商用），对存在非对称研究限制或非对称 VIP 门控的 AI 实验室保留全部权利。

@@ -59,4 +59,4 @@ Sources/SkydiveLite/
 
 ## 许可协议
 
-向本仓库提交的代码贡献将视为同意在 [MIT-NC License](LICENSE) 下发布。
+向本仓库提交的代码贡献将视为同意在 [MIT + No Capture License (MITNC-1.1)](LICENSE) 下发布。
