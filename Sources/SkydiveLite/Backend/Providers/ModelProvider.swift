@@ -593,7 +593,7 @@ struct OpenAICompatibleProvider: ModelProvider {
             request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         }
         if config.providerID == "openrouter" {
-            request.setValue("Skydive Lite", forHTTPHeaderField: "X-Title")
+            request.setValue("OpenDive", forHTTPHeaderField: "X-Title")
         }
     }
 

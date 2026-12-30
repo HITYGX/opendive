@@ -1823,7 +1823,7 @@ struct MainView: View {
                         .frame(width: 38, height: 38)
                 }
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("Skydive Lite")
+                    Text("OpenDive")
                         .font(.system(size: 14, weight: textWeight))
                         .foregroundStyle(primaryText)
                     Text(t("版本 1.0.0，原生 macOS 桌面助手", "Version 1.0.0, native macOS desktop assistant"))
@@ -1847,7 +1847,7 @@ struct MainView: View {
         case .voice: t("设置语音输入、识别语言和相关系统权限", "Configure voice input, recognition language, and required system permissions")
         case .model: t("配置用于屏幕理解和操作规划的模型服务", "Configure the model service for screen understanding and action planning")
         case .safety: t("配置桌面操作保护和风险确认策略", "Configure desktop action safeguards and risk confirmations")
-        case .shortcuts: t("查看 Skydive Lite 的键盘快捷键", "View keyboard shortcuts for Skydive Lite")
+        case .shortcuts: t("查看 OpenDive 的键盘快捷键", "View keyboard shortcuts for OpenDive")
         case .privacy: t("管理屏幕内容保护和本地凭据存储", "Manage screen-content privacy and local credential storage")
         case .about: ""
         }

@@ -122,7 +122,7 @@ final class SpeechInput {
             request.requiresOnDeviceRecognition = true
             Self.logger.info("Using on-device speech recognition (model=\(settings.activeLocalSpeechModelID, privacy: .public))")
         }
-        request.contextualStrings = ["Codex", "Skydive", "新建会话", "本机", "不在项目中"]
+        request.contextualStrings = ["Codex", "OpenDive", "新建会话", "本机", "不在项目中"]
         self.request = request
 
         input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in

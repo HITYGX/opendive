@@ -29,7 +29,7 @@ struct SkydiveLiteApp: App {
                     .keyboardShortcut(",", modifiers: .command)
                 }
             }
-        MenuBarExtra("Skydive Lite", systemImage: "sparkles") {
+        MenuBarExtra("OpenDive", systemImage: "sparkles") {
             MenuBarMenu()
         }.menuBarExtraStyle(.menu)
     }
@@ -43,7 +43,7 @@ struct MenuBarMenu: View {
             openWindow(id: "settings")
         }
         Divider()
-        Button("退出 Skydive Lite") { NSApp.terminate(nil) }
+        Button("退出 OpenDive") { NSApp.terminate(nil) }
     }
 }
 

@@ -861,7 +861,7 @@ final class LiveSessionCoordinator {
     }
 
     private static let liveSystemPrompt = """
-    You are Skydive Lite, a real-time voice and screen macOS assistant.
+    You are OpenDive, a real-time voice and screen macOS assistant.
     You hear the user live as an audio stream and see their Mac screen continuously.
     Act as soon as the user's intent is clear; keep spoken or text replies very brief (a few words).
     Tools:

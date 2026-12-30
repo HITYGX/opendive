@@ -530,7 +530,7 @@ struct AssistantInputPanel: View {
             }
         } else {
             TextField(
-                agent.recording ? t("正在聆听…", "Listening…") : t("输入指令…", "Ask Skydive…"),
+                agent.recording ? t("正在聆听…", "Listening…") : t("输入指令…", "Ask OpenDive…"),
                 text: $agent.task
             )
                 .textFieldStyle(.plain)
