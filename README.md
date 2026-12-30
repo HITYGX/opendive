@@ -13,7 +13,7 @@
 [![Release](https://img.shields.io/github/v/release/HITYGX/opendive?style=flat-square&color=0A84FF)](https://github.com/HITYGX/opendive/releases/latest)
 [![Platform](https://img.shields.io/badge/macOS-14%2B-111111?style=flat-square&logo=apple)](https://www.apple.com/macos/)
 [![Swift](https://img.shields.io/badge/Swift-5.10%2B-F05138?style=flat-square&logo=swift&logoColor=white)](https://www.swift.org/)
-[![License](https://img.shields.io/badge/License-MIT-2ea44f?style=flat-square)](LICENSE)
+[![License](https://img.shields.io/badge/License-MIT--NC-orange?style=flat-square)](LICENSE)
 
 </div>
 
@@ -147,17 +147,18 @@ API Key 仅保存在本机 **macOS 钥匙串（Keychain）** 中，不写入代�
 
 ## 开源协议与免责声明
 
-### 开源协议（SPDX: `MIT`）
+### 许可协议（MIT-NC 非商业许可）
 
-本项目采用 **[MIT License](LICENSE)** 开源，版权所有 © 2026 **GaoXiang Yu (HITYGX)**。
+本项目采用 **[MIT Non-Commercial License (MIT-NC)](LICENSE)**，版权所有 © 2026 **GaoXiang Yu (HITYGX)**。
 
 | 类别 | 说明 |
 | --- | --- |
-| **允许（Permissions）** | 允许自由使用、复制、修改、合并、发布、分发、再许可及用于商业用途 |
+| **允许（Permissions）** | 个人使用、学习研究、复制、修改、合并及非商业分发 |
+| **禁止（Prohibitions）** | 未经版权方书面授权，禁止用于商业用途、商业销售、商业再许可或集成至收费产品/商业服务中 |
 | **条件（Conditions）** | 在所有副本或软件的重要部分中必须保留原版权声明与许可声明 |
 | **限制（Limitations）** | 软件按“原样”（AS IS）提供，不附带任何明示或暗示的担保；作者不对使用引发的任何损失承担责任 |
 
-完整英文协议文本请参阅仓库根目录下的 [LICENSE](LICENSE) 文件。
+如需商业授权，请通过 [GitHub Issues](https://github.com/HITYGX/opendive/issues) 或邮箱联系版权方。完整英文协议文本请参阅仓库根目录下的 [LICENSE](LICENSE) 文件。
 
 ### 自动化与第三方服务免责声明
 

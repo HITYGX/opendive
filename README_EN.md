@@ -13,7 +13,7 @@ Observe your screen and macOS Accessibility tree in a closed loop, and automate 
 [![Release](https://img.shields.io/github/v/release/HITYGX/opendive?style=flat-square&color=0A84FF)](https://github.com/HITYGX/opendive/releases/latest)
 [![Platform](https://img.shields.io/badge/macOS-14%2B-111111?style=flat-square&logo=apple)](https://www.apple.com/macos/)
 [![Swift](https://img.shields.io/badge/Swift-5.10%2B-F05138?style=flat-square&logo=swift&logoColor=white)](https://www.swift.org/)
-[![License](https://img.shields.io/badge/License-MIT-2ea44f?style=flat-square)](LICENSE)
+[![License](https://img.shields.io/badge/License-MIT--NC-orange?style=flat-square)](LICENSE)
 
 </div>
 
@@ -143,15 +143,18 @@ API keys are stored exclusively in the **macOS Keychain**.
 
 ## License & Disclaimer
 
-### Open-Source License (SPDX: `MIT`)
+### License (MIT-NC — Non-Commercial)
 
-OpenDive is licensed under the **[MIT License](LICENSE)**, Copyright © 2026 **GaoXiang Yu (HITYGX)**.
+OpenDive is licensed under the **[MIT Non-Commercial License (MIT-NC)](LICENSE)**, Copyright © 2026 **GaoXiang Yu (HITYGX)**.
 
 | Category | Terms |
 | --- | --- |
-| **Permissions** | Commercial use, modification, distribution, sublicensing, and private use |
-| **Conditions** | Preserve the original copyright and license notice in all copies |
+| **Permissions** | Personal use, academic/educational research, copying, modification, merging, and non-commercial distribution |
+| **Prohibitions** | Commercial use, sale, sublicensing, or integration into paid products/commercial services is prohibited without prior written authorization |
+| **Conditions** | Preserve the original copyright and license notice in all copies or substantial portions |
 | **Limitations** | Provided "AS IS" without warranty or liability of any kind |
+
+For commercial licensing inquiries, please contact the copyright holder via [GitHub Issues](https://github.com/HITYGX/opendive/issues). See [LICENSE](LICENSE) for the full text.
 
 ### Automation & Third-Party Disclaimer
 

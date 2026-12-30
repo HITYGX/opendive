@@ -1,16 +1,26 @@
-MIT License
+MIT Non-Commercial License (MIT-NC)
 
 Copyright (c) 2026 GaoXiang Yu (HITYGX)
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+in the Software without restriction strictly for non-commercial purposes,
+including without limitation the rights to use, copy, modify, merge, publish,
+and distribute copies of the Software, including for personal use, academic
+research, education, and evaluation, subject to the following conditions:
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+1. Notice Retention: The above copyright notice and this permission notice
+   shall be included in all copies or substantial portions of the Software.
+
+2. Non-Commercial Restriction: You may not use, sell, sublicense, lease, or
+   distribute the Software or any derivative works primarily for commercial
+   advantage or monetary compensation (including, without limitation, bundling
+   or integrating the Software into paid products, commercial software, or
+   commercial SaaS/hosted services) without prior written authorization from
+   the copyright holder.
+
+For commercial licensing inquiries, please contact the copyright holder via
+GitHub Issues at https://github.com/HITYGX/opendive/issues.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
