@@ -1,0 +1,8 @@
+.build/
+.swiftpm/
+.DS_Store
+output/
+.agent/
+DerivedData/
+*.xcuserdata/
+*.xcworkspace/xcuserdata/
