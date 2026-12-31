@@ -33,6 +33,113 @@ enum TaskSessionState: Equatable, Sendable {
     }
 }
 
+@MainActor
+private final class LivePlanBuffer {
+    private let livePlan: LivePlan
+    private var pumpTask: Task<Void, Never>?
+    private var timeoutTask: Task<Void, Never>?
+    private var queue: [Result<PlanStreamEvent, Error>] = []
+    private var waiter: CheckedContinuation<Result<PlanStreamEvent, Error>?, Never>?
+    private var finished = false
+    private var cancelled = false
+
+    init(_ livePlan: LivePlan) {
+        self.livePlan = livePlan
+        self.pumpTask = Task { @MainActor [weak self] in
+            do {
+                for try await event in livePlan.events {
+                    guard let self, !self.cancelled else { return }
+                    self.enqueue(.success(event))
+                }
+                self?.markFinished()
+            } catch {
+                guard let self, !self.cancelled else { return }
+                self.enqueue(.failure(error))
+                self.markFinished()
+            }
+        }
+    }
+
+    private func enqueue(_ item: Result<PlanStreamEvent, Error>) {
+        if let cont = waiter {
+            waiter = nil
+            timeoutTask?.cancel()
+            timeoutTask = nil
+            cont.resume(returning: item)
+        } else {
+            queue.append(item)
+        }
+    }
+
+    private func markFinished() {
+        finished = true
+        if let cont = waiter {
+            waiter = nil
+            timeoutTask?.cancel()
+            timeoutTask = nil
+            cont.resume(returning: nil)
+        }
+    }
+
+    private func resolveWaiter(_ value: Result<PlanStreamEvent, Error>?) {
+        guard let cont = waiter else { return }
+        waiter = nil
+        timeoutTask?.cancel()
+        timeoutTask = nil
+        cont.resume(returning: value)
+    }
+
+    func next(timeout: TimeInterval? = nil) async throws -> PlanStreamEvent? {
+        if !queue.isEmpty {
+            return try queue.removeFirst().get()
+        }
+        if finished || cancelled {
+            return nil
+        }
+        let result: Result<PlanStreamEvent, Error>? = await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                if !self.queue.isEmpty {
+                    cont.resume(returning: self.queue.removeFirst())
+                    return
+                }
+                if self.finished || self.cancelled {
+                    cont.resume(returning: nil)
+                    return
+                }
+                self.waiter = cont
+                if let timeout, timeout > 0 {
+                    let ms = max(1, Int((timeout * 1000).rounded()))
+                    self.timeoutTask?.cancel()
+                    self.timeoutTask = Task { @MainActor [weak self] in
+                        try? await Task.sleep(for: .milliseconds(ms))
+                        guard !Task.isCancelled else { return }
+                        self?.resolveWaiter(nil)
+                    }
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.resolveWaiter(nil)
+            }
+        }
+        guard let result else { return nil }
+        return try result.get()
+    }
+
+    func cancel() {
+        guard !cancelled else { return }
+        cancelled = true
+        finished = true
+        pumpTask?.cancel()
+        pumpTask = nil
+        timeoutTask?.cancel()
+        timeoutTask = nil
+        queue.removeAll()
+        livePlan.cancel()
+        resolveWaiter(nil)
+    }
+}
+
 /// Coordinates planning, safety confirmation, cancellable execution, and TTS replies.
 /// Depends on service protocols for low coupling, testability, and lifecycle safety.
 @MainActor
@@ -60,6 +167,7 @@ final class TaskSessionCoordinator {
 
     private var activeTask: Task<Void, Never>?
     private var activeLivePlanCancel: (@Sendable () -> Void)?
+    private var activeConfirmationAlert: NSAlert?
     private var diagnosticTrace: ExecutionTrace?
     private var rejectedActionFeedback: [String] = []
     private var previousObservedSummary: String?
@@ -72,6 +180,21 @@ final class TaskSessionCoordinator {
     private var currentTurnFirstActionSignature: String?
     private var consecutiveNoOpRepeats = 0
     private var lastTurnHadUIChange = true
+    private var touchedAppsThisTask: [String] = []
+    private var prefetchedAX: (snapshot: AccessibilitySnapshotResult, bundleID: String, bounds: CGRect, capturedAt: Date)?
+    private var lastActionFinishedAt: Date?
+
+    var currentTaskFeedbackNotes: [String] { Array(rejectedActionFeedback.suffix(6)) }
+    var currentTaskAppsTouched: [String] { touchedAppsThisTask }
+
+    private func recordTouchedApp(_ bundleID: String?) {
+        guard let trimmed = bundleID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              !touchedAppsThisTask.contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) else {
+            return
+        }
+        touchedAppsThisTask.append(trimmed)
+    }
 
     static func actionRepeatSignature(_ action: PlannedAction) -> String {
         let target = (action.target ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -153,7 +276,38 @@ final class TaskSessionCoordinator {
         case .hotkey:
             let keys = (action.value ?? "").lowercased().replacingOccurrences(of: " ", with: "")
             return !["cmd+l", "command+l", "cmd+a", "command+a", "cmd+c", "cmd+v"].contains(keys)
-        case .type, .wait: return false
+        case .type, .drag, .wait: return false
+        }
+    }
+
+    static func isSpeculativelyEligible(_ action: PlannedAction) -> Bool {
+        if action.riskHint?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "high" {
+            return false
+        }
+        switch action.kind {
+        case .pressElement, .focusElement:
+            let hasTarget = !(action.expectTarget ?? action.target ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let hasRole = !(action.expectRole ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            return hasTarget || hasRole
+        case .click, .doubleClick, .rightClick:
+            return !(action.expectTarget ?? action.target ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .type, .wait, .openApp:
+            return true
+        case .key:
+            let key = (action.value ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let safeKeys: Set<String> = [
+                "return", "enter", "tab", "escape", "esc", "backspace", "delete",
+                "up", "down", "left", "right", "space"
+            ]
+            return safeKeys.contains(key)
+        case .hotkey:
+            let combo = (action.value ?? "").lowercased()
+                .replacingOccurrences(of: " ", with: "")
+                .replacingOccurrences(of: "command", with: "cmd")
+            let safeHotkeys: Set<String> = ["cmd+a", "cmd+c", "cmd+v", "cmd+l", "cmd+f"]
+            return safeHotkeys.contains(combo)
+        case .scroll, .drag:
+            return false
         }
     }
 
@@ -166,15 +320,41 @@ final class TaskSessionCoordinator {
     }
 
     private static func completionSpeech(for plan: Plan, isEnglish: Bool) -> String {
-        if let raw = plan.reply?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !raw.isEmpty,
-           raw.count <= 40 {
-            let lower = raw.lowercased()
-            if (isEnglish && (lower.contains("done") || lower.contains("completed")))
-                || (!isEnglish && raw.contains("完成")) {
-                return raw
+        let inabilityMarkers = [
+            "抱歉", "无法", "不可用", "没能", "尚未", "失败", "没有", "？", "?",
+            "sorry", "cannot", "can't", "unavailable", "failed", "unable", "couldn't"
+        ]
+        let completionMarkers = ["完成", "done", "completed"]
+
+        func truncateForSpeech(_ text: String, limit: Int = 160) -> String {
+            guard text.count > limit else { return text }
+            let prefix = String(text.prefix(limit))
+            let boundaries: [Character] = ["。", "！", "？", ".", "!", "?"]
+            if let lastBoundary = prefix.lastIndex(where: { boundaries.contains($0) }),
+               prefix.distance(from: prefix.startIndex, to: lastBoundary) >= 24 {
+                return String(prefix[...lastBoundary])
             }
-            return isEnglish ? "Task completed. \(raw)" : "任务已完成，\(raw)"
+            return prefix
+        }
+
+        if let raw = plan.reply?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            let spoken = truncateForSpeech(raw)
+            let lower = spoken.lowercased()
+            if inabilityMarkers.contains(where: { lower.contains($0) })
+                || completionMarkers.contains(where: { lower.contains($0) }) {
+                return spoken
+            }
+            if spoken.count <= 40 {
+                return isEnglish ? "Task completed. \(spoken)" : "任务已完成，\(spoken)"
+            }
+            return spoken
+        }
+        let summary = plan.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !summary.isEmpty {
+            let lowerSummary = summary.lowercased()
+            if inabilityMarkers.contains(where: { lowerSummary.contains($0) }) {
+                return truncateForSpeech(summary)
+            }
         }
         return isEnglish ? "Task completed." : "任务已完成。"
     }
@@ -197,6 +377,14 @@ final class TaskSessionCoordinator {
         let matched = aliases.contains { alias in
             let trimmed = alias.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             guard trimmed.count >= 2 else { return false }
+            // Use word-boundary match for pure ASCII aliases so "arc" never matches "search".
+            if trimmed.allSatisfy({ $0.isASCII }) {
+                let pattern = "(?<![a-z0-9])" + NSRegularExpression.escapedPattern(for: trimmed) + "(?![a-z0-9])"
+                if lowerTask.range(of: pattern, options: .regularExpression) == nil { return false }
+                if lowerTask.contains("from \(trimmed) to") { return false }
+                return true
+            }
+            if lowerTask.contains("从\(trimmed)切") || lowerTask.contains("从 \(trimmed) 切") { return false }
             return lowerTask.contains(trimmed)
         }
         guard matched else { return nil }
@@ -211,6 +399,10 @@ final class TaskSessionCoordinator {
         activeLivePlanCancel = nil
         activeTask?.cancel()
         activeTask = nil
+        if activeConfirmationAlert != nil {
+            activeConfirmationAlert = nil
+            NSApp.abortModal()
+        }
         takeoverMonitor?.stop()
         takeoverMonitor = nil
         speechPlayback.stop()
@@ -219,6 +411,8 @@ final class TaskSessionCoordinator {
             confirmationContinuation = nil
             cont.resume(returning: .cancel)
         }
+        prefetchedAX = nil
+        lastActionFinishedAt = nil
         Self.logger.info("TaskSessionCoordinator shut down cleanly.")
     }
 
@@ -227,25 +421,31 @@ final class TaskSessionCoordinator {
         onStateChange: @escaping (TaskSessionState, String) -> Void
     ) {
         diagnosticTrace?.record("cancel_requested")
-        let wasActive = activeTask != nil || activeLivePlanCancel != nil || confirmationContinuation != nil
+        let wasActive = activeTask != nil || activeLivePlanCancel != nil || confirmationContinuation != nil || activeConfirmationAlert != nil
         taskRevision += 1
         activeLivePlanCancel?()
         activeLivePlanCancel = nil
         activeTask?.cancel()
         activeTask = nil
+        if activeConfirmationAlert != nil {
+            activeConfirmationAlert = nil
+            NSApp.abortModal()
+        }
         takeoverMonitor?.stop()
         takeoverMonitor = nil
         if let cont = confirmationContinuation {
             confirmationContinuation = nil
             cont.resume(returning: .cancel)
         }
+        prefetchedAX = nil
+        lastActionFinishedAt = nil
         if wasActive {
             self.speakIfEnabled(settings.isEnglish ? "Task stopped." : "任务已停止。", settings: settings, interrupt: true)
         } else {
             stopSpeech()
         }
         Self.logger.info("Cancelled active task rev=\(self.taskRevision)")
-        onStateChange(.cancelled, "已停止当前任务。")
+        onStateChange(.cancelled, settings.isEnglish ? "Task stopped." : "已停止当前任务。")
     }
 
     func respondToConfirmation(_ choice: ConfirmationChoice) {
@@ -259,12 +459,20 @@ final class TaskSessionCoordinator {
         settings: BackendSettings,
         apiKey: String,
         previousSteps: [String] = [],
+        recentTaskMemory: [String] = [],
+        longTermMemory: [String] = [],
         turnIndex: Int = 0,
         onStateChange: @escaping (TaskSessionState, String) -> Void,
         onPlanReady: @escaping (Plan) -> Void,
         onLog: @escaping (String) -> Void,
         onLivePlan: ((LivePlan) -> Void)? = nil
     ) {
+        let trimmed = taskText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            onStateChange(.idle, settings.isEnglish ? "Describe a task first." : "先描述要完成的任务。")
+            return
+        }
+
         if turnIndex == 0 || diagnosticTrace == nil { diagnosticTrace = ExecutionTrace() }
         if turnIndex == 0 && previousSteps.isEmpty {
             rejectedActionFeedback = []
@@ -278,23 +486,51 @@ final class TaskSessionCoordinator {
             currentTurnFirstActionSignature = nil
             consecutiveNoOpRepeats = 0
             lastTurnHadUIChange = true
+            touchedAppsThisTask = []
+            prefetchedAX = nil
+            lastActionFinishedAt = nil
         }
         let trace = diagnosticTrace
-        trace?.record("planning_started", ["task": taskText, "turn": turnIndex, "model": settings.model])
+        trace?.record("planning_started", ["task": trimmed, "turn": turnIndex, "model": settings.model])
         let reportState = onStateChange
         let onStateChange: (TaskSessionState, String) -> Void = { state, message in
             trace?.record("state", ["state": String(describing: state), "message": message])
             reportState(state, message)
         }
-        let trimmed = taskText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            onStateChange(.idle, settings.isEnglish ? "Describe a task first." : "先描述要完成的任务。")
-            return
+
+        // Capture prior active state before cancelling so instant `.stop` speaks confirmation.
+        let hadPriorActive = activeTask != nil || activeLivePlanCancel != nil || confirmationContinuation != nil || activeConfirmationAlert != nil
+
+        // 0ms Local Instant Fast-Path
+        if turnIndex == 0, let instant = InstantCommandRouter.match(trimmed, isEnglish: settings.isEnglish) {
+            switch instant {
+            case .stop:
+                cancelAll(settings: settings, onStateChange: onStateChange)
+                if !hadPriorActive {
+                    self.speakIfEnabled(settings.isEnglish ? "Task stopped." : "任务已停止。", settings: settings, interrupt: true)
+                }
+                return
+            case .immediatePlan(let instantPlan):
+                activeLivePlanCancel?()
+                activeLivePlanCancel = nil
+                activeTask?.cancel()
+                activeTask = nil
+                taskRevision += 1
+                onLog("本地瞬时指令：\(instantPlan.summary)")
+                onPlanReady(instantPlan)
+                return
+            }
         }
 
         // Cancel any previous in-flight work and bump revision
+        activeLivePlanCancel?()
+        activeLivePlanCancel = nil
         activeTask?.cancel()
         if turnIndex == 0 { stopSpeech() }
+        if activeConfirmationAlert != nil {
+            activeConfirmationAlert = nil
+            NSApp.abortModal()
+        }
         if let cont = confirmationContinuation {
             confirmationContinuation = nil
             cont.resume(returning: .cancel)
@@ -304,20 +540,6 @@ final class TaskSessionCoordinator {
         lastCapturedTarget = nil
         lastCapturedBounds = .zero
         lastCapturedAXSummary = nil
-
-        // 0ms Local Instant Fast-Path (Freefall instant.py pattern)
-        if turnIndex == 0, let instant = InstantCommandRouter.match(trimmed, isEnglish: settings.isEnglish) {
-            switch instant {
-            case .stop:
-                cancelAll(onStateChange: onStateChange)
-                return
-            case .immediatePlan(let instantPlan):
-                onLog("本地瞬时指令：\(instantPlan.summary)")
-                self.speakIfEnabled(instantPlan.reply ?? instantPlan.summary, settings: settings)
-                onPlanReady(instantPlan)
-                return
-            }
-        }
 
         let revision = taskRevision
 
@@ -332,27 +554,47 @@ final class TaskSessionCoordinator {
                 try self.permissions.verifyCapturePermission()
                 try Task.checkCancellation()
 
-                let axTarget = settings.sharedCaptureSource == "app" ? settings.sharedCaptureApp : ""
+                let axTarget = settings.effectiveCaptureBundleID
                 let observationStarted = ProcessInfo.processInfo.systemUptime
                 let axProvider = self.accessibilityProvider
+                let activeDisplayID = ScreenCaptureService.currentActiveDisplayID()
+                let predictedBounds: CGRect? = settings.sharedCaptureSource == "screen"
+                    ? CGDisplayBounds(activeDisplayID)
+                    : nil
                 let initialAX: AccessibilitySnapshotResult?
-                if settings.maskSensitiveInfo {
-                    initialAX = await Task.detached(priority: .userInitiated) {
-                        axProvider.capture(bundleID: axTarget, screenBounds: nil)
-                    }.value
+                if turnIndex > 0,
+                   let prefetched = self.prefetchedAX,
+                   prefetched.bundleID == axTarget,
+                   (predictedBounds == nil || prefetched.bounds == predictedBounds),
+                   Date().timeIntervalSince(prefetched.capturedAt) < 0.45 {
+                    self.prefetchedAX = nil
+                    initialAX = prefetched.snapshot
+                    trace?.record("ax_prefetch_reused", ["age_ms": Int(Date().timeIntervalSince(prefetched.capturedAt) * 1000)])
                 } else {
-                    initialAX = nil
+                    self.prefetchedAX = nil
+                    if settings.maskSensitiveInfo {
+                        initialAX = await Task.detached(priority: .userInitiated) {
+                            axProvider.capture(bundleID: axTarget, screenBounds: predictedBounds)
+                        }.value
+                    } else {
+                        initialAX = nil
+                    }
                 }
                 try Task.checkCancellation()
 
-                // Use pre-warmed ScreenCaptureRing frame (0ms) ONLY on turn 0 in screen mode
-                // AND only if the cached frame came from the currently active display.
+                // Reuse pre-warmed ScreenCaptureRing frame (0ms) across turns in screen mode
+                // as long as the cached frame is strictly newer than the last completed action
+                // and matches the active display.
                 let frame: CapturedFrame
-                if turnIndex == 0,
-                   settings.sharedCaptureSource == "screen",
+                if settings.sharedCaptureSource == "screen",
                    (initialAX?.secureFieldRects.isEmpty ?? true),
-                   let cached = ScreenCaptureRing.shared.latestFreshFrame(maxAge: 0.75, expectedDisplayID: ScreenCaptureService.currentActiveDisplayID()) {
+                   let cached = ScreenCaptureRing.shared.latestFreshFrame(
+                       maxAge: 0.75,
+                       expectedDisplayID: activeDisplayID,
+                       minTimestamp: self.lastActionFinishedAt
+                   ) {
                     frame = cached
+                    trace?.record("hot_frame_reused", ["turn": turnIndex])
                 } else {
                     frame = try await self.screenCapturer.capture(
                         settings: settings,
@@ -383,11 +625,16 @@ final class TaskSessionCoordinator {
                     }
                 }
 
-                // Re-normalize AX & Dock coordinates against the exact captured display bounds (critical for dual monitors)
+                // Reuse the first AX capture when predicted display bounds match captured frame bounds.
                 let capturedBounds = frame.screenBounds
-                let ax = await Task.detached(priority: .userInitiated) {
-                    axProvider.capture(bundleID: axTarget, screenBounds: capturedBounds)
-                }.value
+                let ax: AccessibilitySnapshotResult
+                if let initialAX, let predictedBounds, predictedBounds == capturedBounds {
+                    ax = initialAX
+                } else {
+                    ax = await Task.detached(priority: .userInitiated) {
+                        axProvider.capture(bundleID: axTarget, screenBounds: capturedBounds)
+                    }.value
+                }
                 try Task.checkCancellation()
                 guard self.taskRevision == revision else { return }
 
@@ -400,7 +647,7 @@ final class TaskSessionCoordinator {
                     }
                     self.pendingAppSwitch = nil
                 }
-                let appContext = LocalApplications.context(self.applicationInventory())
+                let appContext = LocalApplications.context(localApps)
                 // Place the static app list BEFORE the dynamic AX tree so local models
                 // can KV-cache the invariant prefix across turns.
                 let modelContext = appContext + "\n\n" + ax.summaryText
@@ -429,8 +676,28 @@ final class TaskSessionCoordinator {
                 if let uiChanges { trace?.record("observed_changes", ["changes": uiChanges]) }
                 trace?.observation(frame, ax: ax, label: "observation")
                 self.lastCapturedBounds = frame.screenBounds
-                self.lastCapturedTarget = frame.target
+                if settings.sharedCaptureSource == "screen",
+                   let axPID = ax.appPID,
+                   frame.target.appPID != axPID {
+                    let reconciled = ScreenCaptureService.resolveFrontmostWindowTarget(
+                        on: frame.target.displayID,
+                        requiredPID: axPID
+                    )
+                    if reconciled.appPID == axPID {
+                        self.lastCapturedTarget = reconciled
+                    } else {
+                        self.lastCapturedTarget = CapturedTarget(
+                            displayID: frame.target.displayID,
+                            appPID: axPID,
+                            windowNumber: nil,
+                            windowFrame: nil
+                        )
+                    }
+                } else {
+                    self.lastCapturedTarget = frame.target
+                }
                 self.lastCapturedAXSummary = ax.summaryText
+                self.recordTouchedApp(ax.appBundleID)
                 let config = ProviderConfig(
                     providerID: settings.providerID,
                     endpoint: settings.endpoint,
@@ -445,7 +712,9 @@ final class TaskSessionCoordinator {
                 let provider = self.providerResolver(settings.providerID)
                 if let onLivePlan, let streaming = provider as? OpenAICompatibleProvider {
                     onLivePlan(streaming.streamActions(config: config, task: trimmed,
-                        accessibilityTree: modelContext, screenshotJPEG: frame.jpegData, previousSteps: planningEvidence, trace: trace))
+                        accessibilityTree: modelContext, screenshotJPEG: frame.jpegData,
+                        previousSteps: planningEvidence, recentMemory: recentTaskMemory,
+                        longTermMemory: longTermMemory, trace: trace))
                     return
                 }
                 let plan = try await provider.planStreaming(
@@ -454,6 +723,8 @@ final class TaskSessionCoordinator {
                     accessibilityTree: modelContext,
                     screenshotJPEG: frame.jpegData,
                     previousSteps: planningEvidence,
+                    recentMemory: recentTaskMemory,
+                    longTermMemory: longTermMemory,
                     onPartialFeedback: { [weak self] partial in
                         Task { @MainActor [weak self] in
                             guard let self, self.taskRevision == revision else { return }
@@ -543,10 +814,16 @@ final class TaskSessionCoordinator {
                 livePlan?.cancel()
                 return
             }
-            self.activeLivePlanCancel = livePlan?.cancel
+            let liveBuffer = livePlan.map { LivePlanBuffer($0) }
+            let cancelLive: @Sendable () -> Void = { [weak liveBuffer] in
+                Task { @MainActor in
+                    liveBuffer?.cancel()
+                }
+            }
+            self.activeLivePlanCancel = liveBuffer != nil ? cancelLive : livePlan?.cancel
             defer {
                 self.activeLivePlanCancel = nil
-                livePlan?.cancel()
+                liveBuffer?.cancel()
             }
             let monitor = UserTakeoverMonitor(enabled: settings.pauseWhenPointerMoves)
             self.takeoverMonitor = monitor
@@ -558,27 +835,13 @@ final class TaskSessionCoordinator {
             }
 
             do {
-                var events = livePlan?.events.makeAsyncIterator()
                 var finalPlan = plan
-                var delayedMonitorTask: Task<Void, Never>?
-                monitor.onInput = { livePlan?.cancel() }
-                if isFirstTurn {
-                    delayedMonitorTask = Task { @MainActor in
-                        try? await Task.sleep(for: .milliseconds(450))
-                        guard !Task.isCancelled, self.taskRevision == revision else { return }
-                        monitor.start()
-                    }
-                } else {
-                    monitor.start()
-                }
-                var nextEvent = try await events?.next()
-                delayedMonitorTask?.cancel()
-                delayedMonitorTask = nil
-                monitor.onInput = nil
-                if monitor.checkTakeover() { throw ExecutionInterruption.userTakeover }
+                // Do NOT start UserTakeoverMonitor while merely waiting for the first model token;
+                // small mouse movement during VLM thinking must not cancel planning before any action begins.
+                var nextEvent = try await liveBuffer?.next()
                 try Task.checkCancellation()
                 guard self.taskRevision == revision else { return }
-                if livePlan != nil && nextEvent == nil {
+                if liveBuffer != nil && nextEvent == nil {
                     throw ProviderError.invalidResponse("Action stream ended unexpectedly")
                 }
                 if case .finished(let end) = nextEvent {
@@ -621,12 +884,17 @@ final class TaskSessionCoordinator {
                 var previousKind: ActionKind?
                 var previousDispatchFinished: TimeInterval?
                 var needsFreshObservation = false
+                var speculativeStepsThisTurn = 0
+                var pendingNextAction: PlannedAction?
                 var index = startIndex
                 while true {
                     try Task.checkCancellation()
                     guard self.taskRevision == revision else { return }
                     let action: PlannedAction
-                    if livePlan != nil {
+                    if let pending = pendingNextAction {
+                        action = pending
+                        pendingNextAction = nil
+                    } else if liveBuffer != nil {
                         guard let event = nextEvent else {
                             throw ProviderError.invalidResponse("Action stream ended before END")
                         }
@@ -641,10 +909,10 @@ final class TaskSessionCoordinator {
                         guard index < plan.actions.count else { break }
                         action = plan.actions[index]
                     }
-                    if livePlan != nil && needsFreshObservation {
+                    if liveBuffer != nil && needsFreshObservation {
                         throw AgentError.targetContextChanged("上一动作后需要刷新画面")
                     }
-                    let total = livePlan == nil ? plan.actions.count : index + 1
+                    let total = liveBuffer == nil ? plan.actions.count : index + 1
                     self.pausedActionIndex = index
                     if let previousKind, let previousDispatchFinished {
                         let configured = settings.stepDelay(after: previousKind, before: action.kind)
@@ -656,11 +924,10 @@ final class TaskSessionCoordinator {
                     }
                     if monitor.checkTakeover() { throw ExecutionInterruption.userTakeover }
                     trace?.action(action, event: "action_received", step: index + 1)
-                    let frontmostBundleID: String? = self.lastCapturedTarget?.appPID.flatMap {
-                        NSRunningApplication(processIdentifier: $0)?.bundleIdentifier
-                    }
+                    let frontmostBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+                    let localApps = self.applicationInventory()
                     let validatedAction: PlannedAction
-                    switch ActionValidator.validate(action, localApps: self.applicationInventory(), frontmostBundleID: frontmostBundleID) {
+                    switch ActionValidator.validate(action, localApps: localApps, frontmostBundleID: frontmostBundleID) {
                     case .valid(let clean):
                         validatedAction = clean
                     case .invalid(let reason):
@@ -770,6 +1037,8 @@ final class TaskSessionCoordinator {
                         self.speakIfEnabled(stepSpeech, settings: settings, interrupt: false)
                     }
 
+                    let preActionAXSummary = self.lastCapturedAXSummary ?? ""
+                    let preActionPID = self.lastCapturedTarget?.appPID
                     let actionStarted = ProcessInfo.processInfo.systemUptime
                     Self.logger.notice("Dispatching step \(index + 1), kind=\(validatedAction.kind.rawValue, privacy: .public)")
                     trace?.action(validatedAction, event: "dispatch_started", step: index + 1)
@@ -793,7 +1062,15 @@ final class TaskSessionCoordinator {
                     if validatedAction.kind == .pressElement || validatedAction.kind == .click {
                         self.pendingAPIVerification = validatedAction.target ?? validatedAction.elementID ?? "控件"
                     }
-                    if validatedAction.kind != .wait { performedMutatingAction = true }
+                    if validatedAction.kind == .openApp {
+                        self.recordTouchedApp(validatedAction.value)
+                    }
+                    if validatedAction.kind != .wait {
+                        performedMutatingAction = true
+                        let finishedAt = Date()
+                        self.lastActionFinishedAt = finishedAt
+                        ScreenCaptureRing.shared.markDirty(after: finishedAt)
+                    }
 
                     let desc = validatedAction.briefDescription(isEnglish: settings.isEnglish)
                     onActionExecuted?(actualClickFeedback.map { "\(desc). \($0)" } ?? desc)
@@ -810,33 +1087,114 @@ final class TaskSessionCoordinator {
                     try Task.checkCancellation()
                     guard self.taskRevision == revision else { return }
                     if monitor.checkTakeover() { throw ExecutionInterruption.userTakeover }
-                    if needsFreshObservation, let onContinueNextTurn {
-                        // The screen has changed. Do not wait for stale remaining
-                        // actions or summary tokens before observing the new UI.
-                        livePlan?.cancel()
-                        self.consecutiveFormatFailures = 0
-                        ScreenCaptureRing.shared.invalidate()
-                        trace?.record("transition_reobserve", ["step": index])
-                        try await ActionExecutor.sleepCheckingTakeover(seconds: 0.12, monitor: monitor)
-                        guard self.taskRevision == revision, !Task.isCancelled else { return }
-                        if monitor.checkTakeover() { throw ExecutionInterruption.userTakeover }
-                        onContinueNextTurn()
-                        return
+                    if needsFreshObservation {
+                        let candidateAction: PlannedAction?
+                        if let liveBuffer {
+                            monitor.onInput = cancelLive
+                            let peeked = try await liveBuffer.next(timeout: 0.22)
+                            monitor.onInput = nil
+                            try Task.checkCancellation()
+                            guard self.taskRevision == revision else { return }
+                            if monitor.checkTakeover() { throw ExecutionInterruption.userTakeover }
+                            if case .finished(let end) = peeked {
+                                finalPlan = end
+                                break
+                            }
+                            if case .action(let next) = peeked {
+                                candidateAction = next
+                            } else {
+                                candidateAction = nil
+                            }
+                        } else if index < plan.actions.count {
+                            candidateAction = plan.actions[index]
+                        } else {
+                            candidateAction = nil
+                        }
+
+                        if let candidate = candidateAction,
+                           let onContinueNextTurn,
+                           speculativeStepsThisTurn < 3,
+                           Self.isSpeculativelyEligible(candidate) {
+                            if let resolved = try await self.resolveSpeculativeAction(
+                                candidate,
+                                after: validatedAction,
+                                preAX: preActionAXSummary,
+                                prePID: preActionPID,
+                                settings: settings,
+                                monitor: monitor
+                            ) {
+                                guard self.taskRevision == revision, !Task.isCancelled else { return }
+                                if monitor.checkTakeover() { throw ExecutionInterruption.userTakeover }
+                                let specDecision = SafetyPolicy.evaluate(resolved.action, settings: settings)
+                                if case .requireConfirmation = specDecision {
+                                    liveBuffer?.cancel()
+                                    self.prefetchedAX = (resolved.snapshot, settings.effectiveCaptureBundleID, resolved.bounds, Date())
+                                    trace?.record("speculative_high_risk_break", ["step": index + 1, "target": resolved.action.target ?? ""])
+                                    onLog("预测步骤涉及高风险操作，切换为看屏确认")
+                                    onContinueNextTurn()
+                                    return
+                                }
+                                let activeDisplayID = ScreenCaptureService.currentActiveDisplayID()
+                                let reqPID: pid_t? = (settings.sharedCaptureSource == "app" || validatedAction.kind == .openApp)
+                                    ? resolved.snapshot.appPID
+                                    : nil
+                                self.lastCapturedBounds = resolved.bounds
+                                self.lastCapturedAXSummary = resolved.snapshot.summaryText
+                                self.previousObservedSummary = resolved.snapshot.summaryText
+                                self.pendingAPIVerification = nil
+                                self.lastCapturedTarget = ScreenCaptureService.resolveFrontmostWindowTarget(
+                                    on: activeDisplayID,
+                                    requiredPID: reqPID
+                                )
+                                speculativeStepsThisTurn += 1
+                                needsFreshObservation = false
+                                trace?.record("speculative_hit", ["step": index + 1, "target": resolved.action.target ?? "", "kind": resolved.action.kind.rawValue])
+                                onLog("世界模型预测命中，无缝衔接：\(resolved.action.briefDescription(isEnglish: settings.isEnglish))")
+                                pendingNextAction = resolved.action
+                                continue
+                            } else {
+                                guard self.taskRevision == revision, !Task.isCancelled else { return }
+                                if monitor.checkTakeover() { throw ExecutionInterruption.userTakeover }
+                                trace?.record("speculative_miss", ["step": index + 1, "expect": candidate.expectTarget ?? candidate.target ?? ""])
+                                onLog("预测控件未出现，切换为看屏重规划")
+                                liveBuffer?.cancel()
+                                self.consecutiveFormatFailures = 0
+                                onContinueNextTurn()
+                                return
+                            }
+                        }
+
+                        if let onContinueNextTurn {
+                            liveBuffer?.cancel()
+                            self.consecutiveFormatFailures = 0
+                            trace?.record("transition_reobserve", ["step": index])
+                            try await self.awaitUITransitionSettle(
+                                after: validatedAction,
+                                preAX: preActionAXSummary,
+                                prePID: preActionPID,
+                                settings: settings,
+                                monitor: monitor
+                            )
+                            guard self.taskRevision == revision, !Task.isCancelled else { return }
+                            if monitor.checkTakeover() { throw ExecutionInterruption.userTakeover }
+                            onContinueNextTurn()
+                            return
+                        }
                     }
-                    if let livePlan {
+                    if let liveBuffer {
                         onStateChange(.planning, settings.isEnglish
                             ? "Waiting for the model's next action…"
                             : "当前动作已发送，正在等待模型的下一步…")
-                        monitor.onInput = livePlan.cancel
+                        monitor.onInput = cancelLive
                         defer { monitor.onInput = nil }
-                        nextEvent = try await events?.next()
+                        nextEvent = try await liveBuffer.next()
                         if monitor.checkTakeover() { throw ExecutionInterruption.userTakeover }
                     }
                 }
 
                 guard self.taskRevision == revision else { return }
                 self.consecutiveFormatFailures = 0
-                ScreenCaptureRing.shared.invalidate()
+                ScreenCaptureRing.shared.markDirty(after: Date())
                 if !finalPlan.isTaskComplete {
                     if let onContinueNextTurn {
                         let settlingDelay = previousKind == .wait ? 0 : 0.15
@@ -923,8 +1281,8 @@ final class TaskSessionCoordinator {
                 }
             } catch ExecutionInterruption.userTakeover {
                 guard self.taskRevision == revision else { return }
-                self.speakIfEnabled(settings.isEnglish ? "Task paused." : "任务已暂停。", settings: settings)
                 if livePlan != nil {
+                    self.speakIfEnabled(settings.isEnglish ? "Task paused." : "任务已暂停。", settings: settings)
                     onStateChange(.pausedByUser(nextStep: self.pausedActionIndex + 1, total: self.pausedActionIndex + 1),
                         settings.isEnglish ? "Paused. Resume to observe again." : "已暂停，继续时将重新观察屏幕。")
                     return
@@ -934,10 +1292,12 @@ final class TaskSessionCoordinator {
                 onLog("检测到用户操作，已暂停执行")
                 if clampedNext >= plan.actions.count {
                     if plan.isTaskComplete {
+                        self.speakIfEnabled(Self.completionSpeech(for: plan, isEnglish: settings.isEnglish), settings: settings)
                         onStateChange(.completedUnverified, settings.isEnglish
                             ? "Actions sent; please verify the task result."
                             : "动作已发送，请确认任务结果。")
                     } else {
+                        self.speakIfEnabled(settings.isEnglish ? "Task paused." : "任务已暂停。", settings: settings)
                         onStateChange(
                             .pausedByUser(nextStep: plan.actions.count, total: plan.actions.count),
                             settings.isEnglish
@@ -946,6 +1306,7 @@ final class TaskSessionCoordinator {
                         )
                     }
                 } else {
+                    self.speakIfEnabled(settings.isEnglish ? "Task paused." : "任务已暂停。", settings: settings)
                     onStateChange(
                         .pausedByUser(nextStep: clampedNext + 1, total: plan.actions.count),
                         settings.isEnglish
@@ -1000,6 +1361,173 @@ final class TaskSessionCoordinator {
         }
     }
 
+    private func resolveSpeculativeAction(
+        _ candidate: PlannedAction,
+        after previousAction: PlannedAction,
+        preAX: String,
+        prePID: pid_t?,
+        settings: BackendSettings,
+        monitor: UserTakeoverMonitor
+    ) async throws -> (action: PlannedAction, snapshot: AccessibilitySnapshotResult, bounds: CGRect)? {
+        if candidate.kind == .wait || candidate.kind == .openApp {
+            let bounds = self.lastCapturedBounds.isEmpty ? CGDisplayBounds(ScreenCaptureService.currentActiveDisplayID()) : self.lastCapturedBounds
+            let snapshot = AccessibilitySnapshotResult(summaryText: self.lastCapturedAXSummary ?? "", secureFieldRects: [])
+            return (candidate, snapshot, bounds)
+        }
+
+        let axTarget = settings.effectiveCaptureBundleID
+        let requiredBundleID: String = previousAction.kind == .openApp
+            ? (previousAction.value ?? "")
+            : axTarget
+        let budget: TimeInterval = previousAction.kind == .openApp ? 1.2 : 0.55
+        let pollStart = ProcessInfo.processInfo.systemUptime
+        if previousAction.kind != .openApp {
+            try await ActionExecutor.sleepCheckingTakeover(seconds: 0.07, monitor: monitor)
+        }
+
+        var latestSnapshot: (snapshot: AccessibilitySnapshotResult, bounds: CGRect)?
+        let expectedLabel = candidate.expectTarget ?? candidate.target
+        let alreadyInPreAX = previousAction.kind != .openApp
+            && expectedLabel.map { AccessibilityContext.summaryContainsTarget(preAX, target: $0) } == true
+
+        while true {
+            try Task.checkCancellation()
+            if monitor.checkTakeover() { throw ExecutionInterruption.userTakeover }
+            let activeBounds = CGDisplayBounds(ScreenCaptureService.currentActiveDisplayID())
+            let snapshot = await Task.detached(priority: .userInitiated) {
+                AccessibilityContext.capture(
+                    bundleID: axTarget,
+                    screenBounds: activeBounds,
+                    includeDock: false,
+                    deadlineBudget: 0.22
+                )
+            }.value
+            latestSnapshot = (snapshot, activeBounds)
+            let elapsed = ProcessInfo.processInfo.systemUptime - pollStart
+            let uiChanged = AccessibilityContext.changes(from: preAX, to: snapshot.summaryText) != nil
+                || (prePID != nil && snapshot.appPID != nil && snapshot.appPID != prePID)
+
+            let appMatches: Bool
+            if previousAction.kind == .openApp, !requiredBundleID.isEmpty {
+                appMatches = snapshot.appBundleID?.caseInsensitiveCompare(requiredBundleID) == .orderedSame
+            } else {
+                appMatches = true
+            }
+
+            if appMatches {
+                switch candidate.kind {
+                case .pressElement, .focusElement, .click, .doubleClick, .rightClick:
+                    if let match = AccessibilityContext.resolveSpeculativeControl(
+                        expectedTarget: expectedLabel,
+                        expectedRole: candidate.expectRole,
+                        kind: candidate.kind,
+                        screenBounds: activeBounds
+                    ) {
+                        if !alreadyInPreAX || uiChanged || elapsed >= 0.22 {
+                            try await ActionExecutor.sleepCheckingTakeover(seconds: 0.035, monitor: monitor)
+                            var rebound = candidate
+                            rebound.elementID = match.elementID
+                            rebound.target = match.label
+                            rebound.x = Double(match.normalizedCenter.x)
+                            rebound.y = Double(match.normalizedCenter.y)
+                            return (rebound, snapshot, activeBounds)
+                        }
+                    }
+                case .type:
+                    let hasTargetOrRole = !(expectedLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        || !(candidate.expectRole ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    if hasTargetOrRole {
+                        if let match = AccessibilityContext.resolveSpeculativeControl(
+                            expectedTarget: expectedLabel,
+                            expectedRole: candidate.expectRole,
+                            kind: .type,
+                            screenBounds: activeBounds
+                        ) {
+                            if !alreadyInPreAX || uiChanged || elapsed >= 0.22 {
+                                try await ActionExecutor.sleepCheckingTakeover(seconds: 0.035, monitor: monitor)
+                                var rebound = candidate
+                                rebound.elementID = match.elementID
+                                rebound.target = match.label
+                                rebound.x = Double(match.normalizedCenter.x)
+                                rebound.y = Double(match.normalizedCenter.y)
+                                return (rebound, snapshot, activeBounds)
+                            }
+                        }
+                    } else if AccessibilityContext.hasFocusedNonSecureTextInput(bundleID: axTarget) && (uiChanged || elapsed >= 0.18) {
+                        return (candidate, snapshot, activeBounds)
+                    }
+                case .key, .hotkey:
+                    if let exp = candidate.expectTarget, !exp.isEmpty {
+                        if AccessibilityContext.resolveSpeculativeControl(
+                            expectedTarget: exp,
+                            expectedRole: candidate.expectRole,
+                            kind: candidate.kind,
+                            screenBounds: activeBounds
+                        ) != nil {
+                            try await ActionExecutor.sleepCheckingTakeover(seconds: 0.035, monitor: monitor)
+                            return (candidate, snapshot, activeBounds)
+                        }
+                    } else if uiChanged || elapsed >= 0.15 {
+                        return (candidate, snapshot, activeBounds)
+                    }
+                default:
+                    break
+                }
+            }
+
+            if elapsed >= budget {
+                if let latestSnapshot {
+                    self.prefetchedAX = (latestSnapshot.snapshot, axTarget, latestSnapshot.bounds, Date())
+                }
+                return nil
+            }
+            try await ActionExecutor.sleepCheckingTakeover(seconds: 0.045, monitor: monitor)
+        }
+    }
+
+    private func awaitUITransitionSettle(
+        after action: PlannedAction,
+        preAX: String,
+        prePID: pid_t?,
+        settings: BackendSettings,
+        monitor: UserTakeoverMonitor
+    ) async throws {
+        let axTarget = settings.effectiveCaptureBundleID
+        let budget: TimeInterval = action.kind == .openApp ? 0.55 : 0.24
+        let start = ProcessInfo.processInfo.systemUptime
+        let expectedBundle = action.kind == .openApp ? (action.value ?? "") : ""
+        while true {
+            try Task.checkCancellation()
+            if monitor.checkTakeover() { throw ExecutionInterruption.userTakeover }
+            let activeBounds = CGDisplayBounds(ScreenCaptureService.currentActiveDisplayID())
+            let snapshot = await Task.detached(priority: .userInitiated) {
+                AccessibilityContext.capture(
+                    bundleID: axTarget,
+                    screenBounds: activeBounds,
+                    includeDock: false,
+                    deadlineBudget: 0.18
+                )
+            }.value
+            let changed: Bool
+            if action.kind == .openApp && !expectedBundle.isEmpty {
+                changed = snapshot.appBundleID?.caseInsensitiveCompare(expectedBundle) == .orderedSame
+            } else {
+                changed = AccessibilityContext.changes(from: preAX, to: snapshot.summaryText) != nil
+                    || (prePID != nil && snapshot.appPID != nil && snapshot.appPID != prePID)
+            }
+            if changed {
+                self.prefetchedAX = (snapshot, axTarget, activeBounds, Date())
+                try await ActionExecutor.sleepCheckingTakeover(seconds: 0.04, monitor: monitor)
+                return
+            }
+            if ProcessInfo.processInfo.systemUptime - start >= budget {
+                self.prefetchedAX = (snapshot, axTarget, activeBounds, Date())
+                return
+            }
+            try await ActionExecutor.sleepCheckingTakeover(seconds: 0.045, monitor: monitor)
+        }
+    }
+
     private func awaitUserConfirmation(
         actionIndex: Int,
         total: Int,
@@ -1019,10 +1547,34 @@ final class TaskSessionCoordinator {
         alert.alertStyle = .warning
         alert.messageText = settings.isEnglish ? "Confirm High-Risk Action" : "高风险操作确认"
         alert.informativeText = "\(reason)\n\(action.briefDescription(isEnglish: settings.isEnglish))"
-        alert.addButton(withTitle: settings.isEnglish ? "Confirm" : "确认执行")
+        let baseConfirmTitle = settings.isEnglish ? "Confirm" : "确认执行"
+        let confirmButton = alert.addButton(withTitle: countdownSeconds > 0 ? "\(baseConfirmTitle) (\(countdownSeconds)s)" : baseConfirmTitle)
         alert.addButton(withTitle: settings.isEnglish ? "Skip" : "跳过")
         alert.addButton(withTitle: settings.isEnglish ? "Cancel" : "取消")
+
+        var countdownTimer: Timer?
+        if countdownSeconds > 0 {
+            confirmButton.isEnabled = false
+            var remaining = countdownSeconds
+            let timer = Timer(timeInterval: 1.0, repeats: true) { t in
+                remaining -= 1
+                if remaining > 0 {
+                    confirmButton.title = "\(baseConfirmTitle) (\(remaining)s)"
+                } else {
+                    confirmButton.title = baseConfirmTitle
+                    confirmButton.isEnabled = true
+                    t.invalidate()
+                }
+            }
+            RunLoop.main.add(timer, forMode: .modalPanel)
+            countdownTimer = timer
+        }
+
+        self.activeConfirmationAlert = alert
         let response = alert.runModal()
+        countdownTimer?.invalidate()
+        self.activeConfirmationAlert = nil
+        guard self.taskRevision == revision else { return .cancel }
         switch response {
         case .alertFirstButtonReturn: return .approve
         case .alertSecondButtonReturn: return .skip

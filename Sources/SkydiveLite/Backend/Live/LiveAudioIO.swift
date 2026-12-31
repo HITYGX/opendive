@@ -13,6 +13,7 @@ final class LiveAudioCapture: @unchecked Sendable {
     private var hasTap = false
     private var configObserver: NSObjectProtocol?
     private var generation = UUID()
+    private var retryCount = 0
 
     func start(
         targetSampleRate: Double,
@@ -22,16 +23,21 @@ final class LiveAudioCapture: @unchecked Sendable {
     ) {
         stop()
         let gen = UUID()
-        lock.withLock { generation = gen }
+        lock.withLock {
+            generation = gen
+            retryCount = 0
+        }
         let preferredUID = deviceUID ?? UserDefaults.standard.string(forKey: "voiceInputDeviceID")
 
         AVAudioApplication.requestRecordPermission { [weak self] granted in
+            guard let self else { return }
+            guard self.lock.withLock({ self.generation == gen }) else { return }
             guard granted else {
                 DispatchQueue.main.async { onError("请允许麦克风访问。") }
                 return
             }
             DispatchQueue.main.async {
-                guard let self, self.lock.withLock({ self.generation == gen }) else { return }
+                guard self.lock.withLock({ self.generation == gen }) else { return }
                 self.begin(targetSampleRate: targetSampleRate, deviceUID: preferredUID, generation: gen, onChunk: onChunk, onError: onError)
             }
         }
@@ -44,13 +50,25 @@ final class LiveAudioCapture: @unchecked Sendable {
         onChunk: @escaping @Sendable (Data, Bool) -> Void,
         onError: @escaping @Sendable (String) -> Void
     ) {
+        guard lock.withLock({ generation == gen }) else { return }
+        teardown()
+
         let input = engine.inputNode
-        if let deviceUID, !deviceUID.isEmpty, deviceUID != "default" {
-            applyInputDevice(uid: deviceUID, to: input)
-        }
+        CoreAudioInputDevice.apply(deviceUID: deviceUID, to: input)
 
         let inputFormat = input.outputFormat(forBus: 0)
         guard inputFormat.channelCount > 0, inputFormat.sampleRate > 0 else {
+            let attempt = lock.withLock { () -> Int in
+                retryCount += 1
+                return retryCount
+            }
+            if attempt <= 2 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+                    guard let self, self.lock.withLock({ self.generation == gen }) else { return }
+                    self.begin(targetSampleRate: targetSampleRate, deviceUID: deviceUID, generation: gen, onChunk: onChunk, onError: onError)
+                }
+                return
+            }
             onError("当前麦克风不可用，请检查音频输入设备。")
             return
         }
@@ -94,18 +112,7 @@ final class LiveAudioCapture: @unchecked Sendable {
                 onChunk(packet, active)
             }
         }
-        hasTap = true
-
-        configObserver = NotificationCenter.default.addObserver(
-            forName: .AVAudioEngineConfigurationChange,
-            object: engine,
-            queue: .main
-        ) { [weak self] _ in
-            guard let self, self.lock.withLock({ self.generation == gen }) else { return }
-            Self.logger.info("Live audio input configuration changed; stopping capture.")
-            self.stop()
-            onError("音频输入设备发生变化，已停止实时语音。")
-        }
+        lock.withLock { hasTap = true }
 
         engine.prepare()
         do {
@@ -114,110 +121,89 @@ final class LiveAudioCapture: @unchecked Sendable {
         } catch {
             stop()
             onError(error.localizedDescription)
+            return
         }
+
+        let observer = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self, self.lock.withLock({ self.generation == gen }) else { return }
+            let attempt = self.lock.withLock { () -> Int in
+                self.retryCount += 1
+                return self.retryCount
+            }
+            if attempt <= 2 {
+                Self.logger.info("Live audio input configuration changed; restarting capture (attempt \(attempt)).")
+                self.teardown()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) { [weak self] in
+                    guard let self, self.lock.withLock({ self.generation == gen }) else { return }
+                    self.begin(targetSampleRate: targetSampleRate, deviceUID: deviceUID, generation: gen, onChunk: onChunk, onError: onError)
+                }
+            } else {
+                Self.logger.info("Live audio input configuration changed repeatedly; stopping capture.")
+                self.stop()
+                onError("音频输入设备发生变化，已停止实时语音。")
+            }
+        }
+        lock.withLock { configObserver = observer }
     }
 
-    func stop() {
-        lock.withLock { generation = UUID() }
-        if let observer = configObserver {
-            NotificationCenter.default.removeObserver(observer)
+    private func teardown() {
+        let (observer, hadTap) = lock.withLock { () -> (NSObjectProtocol?, Bool) in
+            let o = configObserver
+            let h = hasTap
             configObserver = nil
+            hasTap = false
+            return (o, h)
+        }
+        if let observer {
+            NotificationCenter.default.removeObserver(observer)
         }
         if engine.isRunning {
             engine.stop()
         }
-        if hasTap {
+        if hadTap {
             engine.inputNode.removeTap(onBus: 0)
-            hasTap = false
         }
         engine.reset()
     }
 
-    /// Normalized microphone energy in `0.0...1.0` for smooth live voice animations.
-    static func normalizedLevel(pcm16: Data) -> Double {
+    func stop() {
+        lock.withLock { generation = UUID() }
+        teardown()
+    }
+
+    /// Reads mono PCM16LE samples safely regardless of `Data` alignment.
+    private static func computeRMS(pcm16: Data) -> Double {
         let count = pcm16.count / 2
         guard count > 0 else { return 0 }
         var sumSq: Double = 0
         var samples = 0
         pcm16.withUnsafeBytes { raw in
-            let ptr = raw.bindMemory(to: Int16.self)
             var i = 0
             while i < count {
-                let v = Double(ptr[i]) / 32768.0
+                let sample = raw.loadUnaligned(fromByteOffset: i * 2, as: Int16.self)
+                let v = Double(Int16(littleEndian: sample)) / 32768.0
                 sumSq += v * v
                 samples += 1
                 i += 4
             }
         }
         guard samples > 0 else { return 0 }
-        let rms = sqrt(sumSq / Double(samples))
+        return sqrt(sumSq / Double(samples))
+    }
+
+    /// Normalized microphone energy in `0.0...1.0` for smooth live voice animations.
+    static func normalizedLevel(pcm16: Data) -> Double {
+        let rms = computeRMS(pcm16: pcm16)
         return min(1.0, sqrt(max(0.0, rms - 0.002) * 22.0))
     }
 
-    /// Cheap RMS energy check on mono PCM16LE (matches Freefall's `voiced()`).
+    /// Cheap RMS energy check on mono PCM16LE.
     static func isVoiced(pcm16: Data, threshold: Double = 0.012) -> Bool {
-        let count = pcm16.count / 2
-        guard count > 0 else { return false }
-        var sumSq: Double = 0
-        var samples = 0
-        pcm16.withUnsafeBytes { raw in
-            let ptr = raw.bindMemory(to: Int16.self)
-            var i = 0
-            while i < count {
-                let v = Double(ptr[i]) / 32768.0
-                sumSq += v * v
-                samples += 1
-                i += 4
-            }
-        }
-        guard samples > 0 else { return false }
-        return sqrt(sumSq / Double(samples)) > threshold
-    }
-
-    private func applyInputDevice(uid: String, to inputNode: AVAudioInputNode) {
-        guard let deviceID = Self.audioDeviceID(forUID: uid),
-              let audioUnit = inputNode.audioUnit else { return }
-        var mutableID = deviceID
-        _ = AudioUnitSetProperty(
-            audioUnit,
-            kAudioOutputUnitProperty_CurrentDevice,
-            kAudioUnitScope_Global,
-            0,
-            &mutableID,
-            UInt32(MemoryLayout<AudioDeviceID>.size)
-        )
-    }
-
-    private static func audioDeviceID(forUID targetUID: String) -> AudioDeviceID? {
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDevices,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        var dataSize: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &dataSize) == noErr,
-              dataSize > 0 else { return nil }
-        let count = Int(dataSize) / MemoryLayout<AudioDeviceID>.size
-        var devices = [AudioDeviceID](repeating: 0, count: count)
-        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &dataSize, &devices) == noErr else {
-            return nil
-        }
-        for device in devices {
-            var uidAddress = AudioObjectPropertyAddress(
-                mSelector: kAudioDevicePropertyDeviceUID,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            var cfUID: Unmanaged<CFString>?
-            var uidSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
-            let status = withUnsafeMutablePointer(to: &cfUID) { ptr in
-                AudioObjectGetPropertyData(device, &uidAddress, 0, nil, &uidSize, ptr)
-            }
-            if status == noErr, let uid = cfUID?.takeRetainedValue() as String?, uid == targetUID {
-                return device
-            }
-        }
-        return nil
+        computeRMS(pcm16: pcm16) > threshold
     }
 }
 
@@ -225,6 +211,7 @@ private final class PCMChunkAccumulator: @unchecked Sendable {
     private let lock = NSLock()
     private let chunkBytes: Int
     private var buffer = Data()
+    private var readOffset = 0
 
     init(chunkBytes: Int) {
         self.chunkBytes = chunkBytes
@@ -234,9 +221,15 @@ private final class PCMChunkAccumulator: @unchecked Sendable {
         lock.withLock {
             buffer.append(data)
             var ready: [Data] = []
-            while buffer.count >= chunkBytes {
-                ready.append(buffer.prefix(chunkBytes))
-                buffer.removeFirst(chunkBytes)
+            while buffer.count - readOffset >= chunkBytes {
+                let start = buffer.startIndex + readOffset
+                let end = start + chunkBytes
+                ready.append(Data(buffer[start..<end]))
+                readOffset += chunkBytes
+            }
+            if readOffset > 0 && (readOffset >= buffer.count || readOffset >= chunkBytes * 4) {
+                buffer.removeSubrange(buffer.startIndex..<(buffer.startIndex + readOffset))
+                readOffset = 0
             }
             return ready
         }
@@ -244,24 +237,35 @@ private final class PCMChunkAccumulator: @unchecked Sendable {
 }
 
 /// Low-latency streaming PCM16 24kHz audio output for realtime voice replies with instant barge-in flush.
+/// Safely buffers odd trailing bytes and uses unaligned loads to prevent runtime traps or sample shifts.
 final class LiveAudioOutput: @unchecked Sendable {
     private let engine = AVAudioEngine()
     private let player = AVAudioPlayerNode()
     private let lock = NSLock()
     private var started = false
+    private var pendingByte: UInt8?
+    private var configObserver: NSObjectProtocol?
     private let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24_000, channels: 1, interleaved: false)!
 
-    func enqueuePCM16_24k(_ data: Data) {
-        let sampleCount = data.count / 2
-        guard sampleCount > 0 else { return }
+    func enqueuePCM16_24k(_ incoming: Data) {
+        guard !incoming.isEmpty else { return }
         lock.withLock {
+            var data = incoming
+            if let leftover = pendingByte {
+                var combined = Data(capacity: 1 + data.count)
+                combined.append(leftover)
+                combined.append(data)
+                data = combined
+                pendingByte = nil
+            }
+            if data.count % 2 == 1 {
+                pendingByte = data.removeLast()
+            }
+            let sampleCount = data.count / 2
+            guard sampleCount > 0 else { return }
+
             if !started {
-                engine.attach(player)
-                engine.connect(player, to: engine.mainMixerNode, format: format)
-                engine.prepare()
-                try? engine.start()
-                player.play()
-                started = true
+                setupGraphLocked()
             } else if !engine.isRunning {
                 try? engine.start()
                 player.play()
@@ -270,17 +274,44 @@ final class LiveAudioOutput: @unchecked Sendable {
                   let dst = pcm.floatChannelData?[0] else { return }
             pcm.frameLength = AVAudioFrameCount(sampleCount)
             data.withUnsafeBytes { raw in
-                let src = raw.bindMemory(to: Int16.self)
                 for i in 0..<sampleCount {
-                    dst[i] = Float(src[i]) / 32768.0
+                    let sample = Int16(littleEndian: raw.loadUnaligned(fromByteOffset: i * 2, as: Int16.self))
+                    dst[i] = Float(sample) / 32768.0
                 }
             }
             player.scheduleBuffer(pcm, completionHandler: nil)
         }
     }
 
+    private func setupGraphLocked() {
+        engine.attach(player)
+        engine.connect(player, to: engine.mainMixerNode, format: format)
+        engine.prepare()
+        try? engine.start()
+        player.play()
+        started = true
+        if configObserver == nil {
+            configObserver = NotificationCenter.default.addObserver(
+                forName: .AVAudioEngineConfigurationChange,
+                object: engine,
+                queue: nil
+            ) { [weak self] _ in
+                guard let self else { return }
+                self.lock.withLock {
+                    guard self.started else { return }
+                    self.player.stop()
+                    self.engine.stop()
+                    self.engine.prepare()
+                    try? self.engine.start()
+                    self.player.play()
+                }
+            }
+        }
+    }
+
     func flush() {
         lock.withLock {
+            pendingByte = nil
             guard started else { return }
             player.stop()
             player.reset()
@@ -289,13 +320,21 @@ final class LiveAudioOutput: @unchecked Sendable {
     }
 
     func stop() {
-        lock.withLock {
-            guard started else { return }
-            player.stop()
-            engine.stop()
-            engine.detach(player)
-            engine.reset()
-            started = false
+        let observer: NSObjectProtocol? = lock.withLock {
+            pendingByte = nil
+            let o = configObserver
+            configObserver = nil
+            if started {
+                player.stop()
+                engine.stop()
+                engine.detach(player)
+                engine.reset()
+                started = false
+            }
+            return o
+        }
+        if let observer {
+            NotificationCenter.default.removeObserver(observer)
         }
     }
 }

@@ -327,6 +327,7 @@ struct SearchableSetting: Identifiable, Hashable {
         // 通用
         .init(id: "gen.language", zhTitle: "应用语言", enTitle: "App language", section: .general, keywords: "语言 Language 简体中文 English 跟随系统 System 偏好"),
         .init(id: "gen.speed", zhTitle: "执行延迟", enTitle: "Execution delay", section: .general, keywords: "行为 Behaviour 速度 Speed 延迟 Delay 时间 等待 自定义 Custom"),
+        .init(id: "gen.pointer", zhTitle: "指针速度", enTitle: "Pointer speed", section: .general, keywords: "行为 Behaviour 鼠标 指针 Pointer Speed 速度"),
         .init(id: "gen.buddy", zhTitle: "显示桌面助手浮标", enTitle: "Show the buddy", section: .general, keywords: "行为 Behaviour 浮标 悬浮 助手 Buddy"),
         .init(id: "gen.cursor", zhTitle: "空闲时跟随光标", enTitle: "Follow my cursor when idle", section: .general, keywords: "行为 Behaviour 鼠标 光标 Cursor Idle"),
         .init(id: "gen.colorMode", zhTitle: "颜色模式", enTitle: "Color mode", section: .general, keywords: "外观 Appearance 主题 Theme 浅色 Light 深色 Dark 跟随系统 System"),
@@ -335,6 +336,7 @@ struct SearchableSetting: Identifiable, Hashable {
         .init(id: "voice.realtime", zhTitle: "实时语音交互", enTitle: "Realtime voice interaction", section: .voice, keywords: "连续 语音交互 Live Voice"),
         .init(id: "voice.mic", zhTitle: "麦克风", enTitle: "Microphone", section: .voice, keywords: "语音输入 Voice Microphone Device 麦克风 输入源"),
         .init(id: "voice.source", zhTitle: "识别方式", enTitle: "Recognition", section: .voice, keywords: "语音输入 Cloud Local 云端 本地模型 Live"),
+        .init(id: "voice.locale", zhTitle: "识别语言", enTitle: "Recognition language", section: .voice, keywords: "语音输入 语言 Language 中文 English"),
         .init(id: "voice.models", zhTitle: "本机语音模型", enTitle: "Local Models", section: .voice, keywords: "Parakeet Canary Whisper Small Turbo Download 下载"),
         .init(id: "voice.speak", zhTitle: "朗读回复", enTitle: "Speak replies", section: .voice, keywords: "语音朗读 Spoken replies TTS"),
         .init(id: "voice.persona", zhTitle: "语音音色", enTitle: "Voice", section: .voice, keywords: "语音朗读 语音库 Voice Library Aoede Kore Puck Charon 音色"),
@@ -348,18 +350,19 @@ struct SearchableSetting: Identifiable, Hashable {
         .init(id: "model.detail", zhTitle: "截图清晰度", enTitle: "Screenshot detail", section: .model, keywords: "模型配置 视觉 Vision 自动 Auto 标准 Low 高清 High"),
         // 安全
         .init(id: "safety.confirm", zhTitle: "高风险操作确认", enTitle: "Confirm high-risk actions", section: .safety, keywords: "执行保护 Safeguards Confirm 删除 付款 密码 消息"),
-        .init(id: "safety.countdown", zhTitle: "确认倒计时", enTitle: "Confirmation countdown", section: .safety, keywords: "执行保护 倒计时 Countdown seconds 秒"),
+        .init(id: "safety.countdown", zhTitle: "确认等待时间", enTitle: "Confirmation timeout", section: .safety, keywords: "执行保护 倒计时 Countdown seconds 秒 超时"),
         .init(id: "safety.pointerPause", zhTitle: "移动指针时暂停", enTitle: "Pause when pointer moves", section: .safety, keywords: "鼠标移动 暂停 接管"),
         // 快捷键
         .init(id: "key.toggle", zhTitle: "显示或隐藏悬浮窗", enTitle: "Show or hide assistant", section: .shortcuts, keywords: "全局 快捷键 Toggle Overlay"),
         .init(id: "key.voice", zhTitle: "按住说话", enTitle: "Push to Talk", section: .shortcuts, keywords: "语音 Voice 输入 快捷键"),
-        .init(id: "key.mic", zhTitle: "开启或关闭语音输入", enTitle: "Toggle voice input", section: .shortcuts, keywords: "麦克风 Mic 语音 Dictation"),
+        .init(id: "key.mic", zhTitle: "语音输入开关", enTitle: "Toggle voice input", section: .shortcuts, keywords: "麦克风 Mic 语音 Dictation"),
         // 隐私
         .init(id: "priv.scope", zhTitle: "共享范围", enTitle: "Sharing scope", section: .privacy, keywords: "截图 屏幕 应用 App Screen Share"),
         .init(id: "priv.mask", zhTitle: "屏蔽敏感信息", enTitle: "Mask sensitive info", section: .privacy, keywords: "截图隐私 Capture Private Password 密码 敏感信息"),
         .init(id: "privacy.ax", zhTitle: "辅助功能权限", enTitle: "Accessibility permission", section: .privacy, keywords: "系统权限 Accessibility 辅助功能"),
         .init(id: "privacy.mic", zhTitle: "麦克风权限", enTitle: "Microphone permission", section: .privacy, keywords: "系统权限 Microphone 麦克风 语音"),
         .init(id: "privacy.screen", zhTitle: "屏幕录制权限", enTitle: "Screen recording permission", section: .privacy, keywords: "系统权限 Screen Recording 屏幕录制"),
+        .init(id: "privacy.memory", zhTitle: "短期与长期记忆", enTitle: "Short- & Long-Term Memory", section: .privacy, keywords: "记忆 短期 长期 偏好 经验 memory preference lesson"),
     ]
 }
 

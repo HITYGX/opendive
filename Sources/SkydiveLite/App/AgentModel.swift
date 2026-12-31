@@ -25,12 +25,22 @@ struct AppChoice: Identifiable, Hashable {
     var busy = false
     var recording = false
     var continuousVoiceInput = false
-    var screenshot: NSImage?
-    var log: [String] = []
+    var log: [String] = [] {
+        didSet {
+            if log.count > 200 {
+                log.removeFirst(log.count - 200)
+            }
+        }
+    }
+
+    var shortTermMemoryCount: Int { MemoryStore.shared.shortTermCount }
+    var longTermMemoryCount: Int { MemoryStore.shared.longTermCount }
 
     private let session = TaskSessionCoordinator()
     private var terminateObserver: NSObjectProtocol?
     private var executedHistory: [String] = []
+    private var activeTaskRunID = UUID()
+    private var previousTaskForActiveRun: ShortTermTaskMemory?
     private var currentTurnIndex: Int = 0
     private var submittedTask = ""
     private var voiceGeneration = UUID()
@@ -45,7 +55,8 @@ struct AppChoice: Identifiable, Hashable {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
+                MemoryStore.shared.flushToDisk()
                 SpeechInput.shared.stop()
                 self?.liveSession.stop()
                 self?.session.shutdown()
@@ -74,8 +85,25 @@ struct AppChoice: Identifiable, Hashable {
 
     private var realtimeSilenceTask: Task<Void, Never>?
     private var realtimeCommittedPrefix = ""
+    private var realtimeLastSeenText = ""
+    private var realtimeConsecutiveErrors = 0
     private var realtimeVoiceActive = false
     private let liveSession = LiveSessionCoordinator()
+
+    func stopAllVoiceInput() {
+        realtimeVoiceActive = false
+        realtimeSilenceTask?.cancel()
+        realtimeSilenceTask = nil
+        realtimeCommittedPrefix = ""
+        realtimeLastSeenText = ""
+        realtimeConsecutiveErrors = 0
+        voiceGeneration = UUID()
+        liveSession.stop()
+        SpeechInput.shared.stop()
+        recording = false
+        continuousVoiceInput = false
+        LiveVoiceMeter.shared.reset()
+    }
 
     func setRealtimeVoiceInteraction(_ enabled: Bool) {
         realtimeVoiceActive = enabled
@@ -141,6 +169,7 @@ struct AppChoice: Identifiable, Hashable {
         voiceGeneration = generation
         voiceTranscript = ""
         realtimeCommittedPrefix = ""
+        realtimeLastSeenText = ""
         recording = true
         continuousVoiceInput = true
         status = "实时语音交互已开启，正在聆听…"
@@ -149,8 +178,16 @@ struct AppChoice: Identifiable, Hashable {
         }) { [weak self] text in
             Task { @MainActor in
                 guard let self, self.realtimeVoiceActive, self.voiceGeneration == generation else { return }
+                self.realtimeConsecutiveErrors = 0
                 self.voiceTranscript = text
+                // Ignore self-TTS echo while our own SpeechPlaybackService is actively reading aloud.
+                if SpeechPlaybackService.shared.isSpeaking {
+                    self.realtimeCommittedPrefix = text
+                    self.realtimeLastSeenText = text
+                    return
+                }
                 let delta = self.extractRealtimeDelta(from: text)
+                self.realtimeLastSeenText = text
                 guard !delta.isEmpty else { return }
                 // Show full accumulated transcript in the floating bar so earlier sentences remain visible.
                 self.task = text
@@ -182,14 +219,18 @@ struct AppChoice: Identifiable, Hashable {
                 guard let self, self.voiceGeneration == generation else { return }
                 self.recording = false
                 self.realtimeSilenceTask?.cancel()
-                if self.realtimeVoiceActive {
-                    // Restart listening cleanly after SFSpeechRecognizer's ~60s session boundary
+                let isPermanent = error.contains("允许") || error.contains("不可用") || error.contains("denied") || error.contains("不支持")
+                if self.realtimeVoiceActive && !isPermanent && self.realtimeConsecutiveErrors < 3 {
+                    self.realtimeConsecutiveErrors += 1
+                    let delayMs = 450 * self.realtimeConsecutiveErrors
+                    // Restart listening cleanly after transient/60s boundary errors.
                     Task { @MainActor [weak self] in
-                        try? await Task.sleep(for: .milliseconds(450))
+                        try? await Task.sleep(for: .milliseconds(delayMs))
                         guard let self, self.realtimeVoiceActive else { return }
                         self.startRealtimeListeningLoop()
                     }
                 } else {
+                    self.realtimeVoiceActive = false
                     self.continuousVoiceInput = false
                     self.status = "语音输入失败：\(error)"
                 }
@@ -200,11 +241,27 @@ struct AppChoice: Identifiable, Hashable {
     private func extractRealtimeDelta(from fullText: String) -> String {
         let trimmedFull = fullText.trimmingCharacters(in: .whitespacesAndNewlines)
         let prefix = realtimeCommittedPrefix.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !prefix.isEmpty, trimmedFull.hasPrefix(prefix) {
+        guard !prefix.isEmpty else { return trimmedFull }
+        if trimmedFull.hasPrefix(prefix) {
             return String(trimmedFull.dropFirst(prefix.count))
                 .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
         }
-        return trimmedFull
+        // Guard against retroactive ASR punctuation/homophone edits re-submitting prior sentences.
+        if trimmedFull.count <= prefix.count + 1 {
+            return ""
+        }
+        // Find longest common prefix and avoid returning already-seen edited prefix text.
+        let pChars = Array(prefix)
+        let fChars = Array(trimmedFull)
+        var common = 0
+        while common < pChars.count && common < fChars.count && pChars[common] == fChars[common] {
+            common += 1
+        }
+        if Double(common) / Double(max(1, pChars.count)) >= 0.70 {
+            return String(fChars.dropFirst(min(fChars.count, pChars.count)))
+                .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+        }
+        return ""
     }
 
     func setContinuousVoiceInput(_ enabled: Bool) {
@@ -261,8 +318,94 @@ struct AppChoice: Identifiable, Hashable {
         submitTask()
     }
 
+    private func currentProviderConfig() -> ProviderConfig {
+        let settings = BackendSettings.current(endpoint: endpoint, model: model, targetBundleID: targetBundleID)
+        return ProviderConfig(
+            providerID: settings.providerID,
+            endpoint: settings.endpoint,
+            model: settings.model,
+            apiKey: apiKey,
+            visionDetail: settings.visionDetail,
+            privateMode: false
+        )
+    }
+
+    @discardableResult
+    private func recordActiveTaskMemory(outcome: String, detail: String) -> ShortTermTaskMemory? {
+        let trimmedTask = submittedTask.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTask.isEmpty else { return nil }
+        let cleanDetail = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+        let record = ShortTermTaskMemory(
+            id: activeTaskRunID,
+            task: trimmedTask,
+            steps: Array(executedHistory.suffix(12)),
+            feedbackNotes: session.currentTaskFeedbackNotes,
+            appsTouched: session.currentTaskAppsTouched,
+            outcome: outcome,
+            resultSummary: String(cleanDetail.prefix(360)),
+            timestamp: Date()
+        )
+        MemoryStore.shared.upsertShortTermTask(record)
+        return record
+    }
+
+    private func handleSessionStateChange(_ newState: TaskSessionState, message: String) {
+        sessionState = newState
+        busy = newState.isBusy
+        status = message
+        switch newState {
+        case .completed:
+            if let rec = recordActiveTaskMemory(outcome: "completed", detail: message) {
+                MemoryStore.shared.reflectOnCompletedTask(rec, previousTask: previousTaskForActiveRun, config: currentProviderConfig())
+            }
+        case .completedUnverified:
+            if let rec = recordActiveTaskMemory(outcome: "completed_unverified", detail: message) {
+                MemoryStore.shared.reflectOnCompletedTask(rec, previousTask: previousTaskForActiveRun, config: currentProviderConfig())
+            }
+        case .failed(let reason):
+            if let rec = recordActiveTaskMemory(outcome: "failed", detail: reason.isEmpty ? message : reason) {
+                MemoryStore.shared.reflectOnCompletedTask(rec, previousTask: previousTaskForActiveRun, config: currentProviderConfig())
+            }
+        case .cancelled:
+            if let rec = recordActiveTaskMemory(outcome: "cancelled", detail: message) {
+                MemoryStore.shared.reflectOnCompletedTask(rec, previousTask: previousTaskForActiveRun, config: currentProviderConfig())
+            }
+        case .maxTurnsReached:
+            if let rec = recordActiveTaskMemory(outcome: "incomplete_turn_limit", detail: message) {
+                MemoryStore.shared.reflectOnCompletedTask(rec, previousTask: previousTaskForActiveRun, config: currentProviderConfig())
+            }
+        case .pausedByUser:
+            recordActiveTaskMemory(outcome: "paused_by_user", detail: message)
+        default:
+            break
+        }
+    }
+
+    func openMemoryFolder() {
+        let dir = MemoryStore.shared.storageDirectoryURL
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(dir)
+    }
+
+    func clearAllMemory() {
+        MemoryStore.shared.clearAll()
+    }
+
+    func compactMemoryNow() {
+        MemoryStore.shared.compactNow(config: currentProviderConfig())
+    }
+
     func submitTask(overrideText: String? = nil) {
-        submittedTask = overrideText ?? task
+        if recording && !realtimeVoiceActive {
+            toggleVoice()
+        }
+        if sessionState.isBusy || !executedHistory.isEmpty {
+            recordActiveTaskMemory(outcome: "interrupted_by_new_task", detail: status)
+        }
+        let nextTask = overrideText ?? task
+        previousTaskForActiveRun = MemoryStore.shared.latestShortTermTask
+        activeTaskRunID = UUID()
+        submittedTask = nextTask
         executedHistory = []
         currentTurnIndex = 0
         runPlanningTurn(turnIndex: 0)
@@ -278,17 +421,21 @@ struct AppChoice: Identifiable, Hashable {
         UserDefaults.standard.set(model, forKey: "model")
         UserDefaults.standard.set(targetBundleID, forKey: "targetApp")
 
+        let memoryBundle = MemoryStore.shared.buildPromptMemory(
+            for: submittedTask,
+            frontmostBundleID: NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        )
+
         session.startPlanning(
             taskText: submittedTask,
             settings: settings,
             apiKey: apiKey,
             previousSteps: executedHistory,
+            recentTaskMemory: memoryBundle.shortTermLines,
+            longTermMemory: memoryBundle.longTermLines,
             turnIndex: turnIndex,
             onStateChange: { [weak self] newState, message in
-                guard let self else { return }
-                self.sessionState = newState
-                self.busy = newState.isBusy
-                self.status = message
+                self?.handleSessionStateChange(newState, message: message)
             },
             onPlanReady: { [weak self] generatedPlan in
                 guard let self else { return }
@@ -296,9 +443,8 @@ struct AppChoice: Identifiable, Hashable {
                 if !generatedPlan.actions.isEmpty {
                     self.executePlan()
                 } else {
-                    self.sessionState = .completed
-                    self.busy = false
-                    self.status = generatedPlan.reply ?? generatedPlan.summary
+                    let msg = generatedPlan.reply ?? generatedPlan.summary
+                    self.handleSessionStateChange(.completed, message: msg)
                 }
             },
             onLog: { [weak self] entry in
@@ -329,10 +475,7 @@ struct AppChoice: Identifiable, Hashable {
                 self?.executedHistory.append(completedDesc)
             },
             onStateChange: { [weak self] newState, message in
-                guard let self else { return }
-                self.sessionState = newState
-                self.busy = newState.isBusy
-                self.status = message
+                self?.handleSessionStateChange(newState, message: message)
             },
             onLog: { [weak self] entry in
                 self?.log.append(entry)
@@ -380,10 +523,7 @@ struct AppChoice: Identifiable, Hashable {
     func stopTask() {
         let settings = BackendSettings.current(endpoint: endpoint, model: model, targetBundleID: targetBundleID)
         session.cancelAll(settings: settings) { [weak self] newState, message in
-            guard let self else { return }
-            self.sessionState = newState
-            self.busy = false
-            self.status = message
+            self?.handleSessionStateChange(newState, message: message)
         }
     }
 }

@@ -5,8 +5,10 @@ struct LocalApplication: Equatable, Sendable {
     let bundleID: String
     let name: String
     let url: URL
+    var localizedDisplayName: String = ""
+
     var aliases: [String] {
-        var names = [name, url.deletingPathExtension().lastPathComponent, bundleID]
+        var names = [name, localizedDisplayName, url.deletingPathExtension().lastPathComponent, bundleID]
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         if bundleID == "com.openai.codex" { names.append("Codex") }
@@ -15,7 +17,30 @@ struct LocalApplication: Equatable, Sendable {
 }
 
 enum LocalApplications {
-    @MainActor static func inventory() -> [LocalApplication] {
+    @MainActor private static var cachedApps: [LocalApplication] = []
+    @MainActor private static var lastScanUptime: TimeInterval = -1000
+    @MainActor private static var observersInstalled = false
+    private static let cacheTTL: TimeInterval = 30.0
+
+    @MainActor private static func installObserversIfNeeded() {
+        guard !observersInstalled else { return }
+        observersInstalled = true
+        let center = NSWorkspace.shared.notificationCenter
+        center.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { lastScanUptime = -1000 }
+        }
+        center.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { lastScanUptime = -1000 }
+        }
+    }
+
+    @MainActor static func inventory(forceRefresh: Bool = false) -> [LocalApplication] {
+        installObserversIfNeeded()
+        let now = ProcessInfo.processInfo.systemUptime
+        if !forceRefresh, !cachedApps.isEmpty, (now - lastScanUptime) < cacheTTL {
+            return cachedApps
+        }
+
         var apps: [String: LocalApplication] = [:]
         let ownID = Bundle.main.bundleIdentifier
         let roots = [
@@ -35,17 +60,27 @@ enum LocalApplications {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let bundleName = (bundle.object(forInfoDictionaryKey: "CFBundleName") as? String)?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
+            let localizedFSName = FileManager.default.displayName(atPath: url.path)
+                .replacingOccurrences(of: ".app", with: "", options: [.backwards, .caseInsensitive])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
             let name = (displayName?.isEmpty == false ? displayName : nil)
                 ?? (bundleName?.isEmpty == false ? bundleName : nil)
                 ?? url.deletingPathExtension().lastPathComponent
-            apps[id] = LocalApplication(bundleID: id, name: name, url: url)
+            apps[id] = LocalApplication(bundleID: id, name: name, url: url, localizedDisplayName: localizedFSName)
         }
-        return apps.values.sorted { $0.bundleID < $1.bundleID }
+        let sorted = apps.values.sorted { $0.bundleID < $1.bundleID }
+        cachedApps = sorted
+        lastScanUptime = now
+        return sorted
     }
 
     static func resolve(_ nameOrID: String, in apps: [LocalApplication]) -> LocalApplication? {
         let query = nameOrID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return nil }
+        // Prioritize exact bundleID match before checking name aliases.
+        if let exactBundle = apps.first(where: { $0.bundleID.caseInsensitiveCompare(query) == .orderedSame }) {
+            return exactBundle
+        }
         let matches = apps.filter { $0.aliases.contains { $0.caseInsensitiveCompare(query) == .orderedSame } }
         return matches.count == 1 ? matches[0] : nil
     }

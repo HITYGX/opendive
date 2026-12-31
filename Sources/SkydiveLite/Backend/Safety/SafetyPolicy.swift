@@ -41,7 +41,9 @@ enum SafetyPolicy {
     /// Canonicalized high-risk hotkey combinations (sorted modifiers + normalized key).
     private static let highRiskHotkeys: Set<String> = [
         "cmd+delete",
+        "cmd+opt+delete",
         "cmd+shift+delete",
+        "cmd+shift+opt+delete",
         "cmd+q",
         "cmd+opt+esc",
         "cmd+return",
@@ -147,6 +149,13 @@ enum SafetyPolicy {
                 ? "Target Y coordinate is invalid or out of screen bounds (\(y))."
                 : "目标 Y 坐标无效或超出屏幕范围 (\(y))")
         }
+        for (name, coord) in [("from_x", action.fromX), ("from_y", action.fromY), ("to_x", action.toX), ("to_y", action.toY)] {
+            if let coord, (!coord.isFinite || !(0.0...1.0).contains(coord)) {
+                return (.blocked, isEnglish
+                    ? "Drag coordinate \(name) is invalid or out of screen bounds (\(coord))."
+                    : "拖拽坐标 \(name) 无效或超出屏幕范围 (\(coord))")
+            }
+        }
         if let deltaY = action.deltaY, !deltaY.isFinite {
             return (.blocked, isEnglish
                 ? "Invalid scroll delta (\(deltaY))."
@@ -162,8 +171,8 @@ enum SafetyPolicy {
         let actualTarget = binding.map { "\($0.role) \($0.title) \($0.detail) \($0.label)" } ?? ""
         let targetText = normalize("\(action.target ?? "") \(actualTarget)")
 
-        // 2. Block credential/secret entry unconditionally (including doubleClick / rightClick and AXSecureTextField)
-        if [.type, .click, .doubleClick, .rightClick, .pressElement, .focusElement].contains(action.kind) {
+        // 2. Block credential/secret entry unconditionally (including doubleClick / rightClick / drag and AXSecureTextField)
+        if [.type, .click, .doubleClick, .rightClick, .drag, .pressElement, .focusElement].contains(action.kind) {
             if let role = binding?.role.lowercased(), role.contains("securetextfield") {
                 return (.blocked, isEnglish
                     ? "Safety policy blocks automated interaction with secure password fields."
@@ -205,19 +214,18 @@ enum SafetyPolicy {
                 : "模型标记为高影响操作")
         }
 
-        // 6. Keyword-based high-risk detection (only for button/control actions, never search links or plain typing)
-        let isControlClick = [.click, .doubleClick, .pressElement].contains(action.kind)
+        // 6. Keyword-based high-risk detection (all interactive controls including AXLink and long labels)
+        let isControlClick = [.click, .doubleClick, .drag, .pressElement].contains(action.kind)
         if isControlClick {
             let role = binding?.role ?? ""
-            let rawLabel = (binding?.label ?? action.target ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let isNavigationLink = role == "AXLink"
+            let passiveRoles: Set<String> = ["AXStaticText", "AXHeading", "AXImage"]
+            let isNonInteractiveResult = passiveRoles.contains(role)
                 || targetText.contains("搜索结果")
                 || targetText.contains("search result")
                 || targetText.contains("http://")
                 || targetText.contains("https://")
                 || targetText.contains("www.")
-                || rawLabel.count > 16
-            if !isNavigationLink,
+            if !isNonInteractiveResult,
                let word = firstMatchingKeyword(
                    in: targetText,
                    ascii: highRiskASCIIKeywords,

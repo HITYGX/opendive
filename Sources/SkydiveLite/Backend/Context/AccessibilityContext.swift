@@ -6,6 +6,8 @@ struct AccessibilitySnapshotResult: Sendable {
     var summaryText: String
     /// Screen-space (top-left origin) rectangles of password/secure text fields to redact.
     var secureFieldRects: [CGRect]
+    var appPID: pid_t? = nil
+    var appBundleID: String? = nil
 }
 
 struct AccessibilityBinding {
@@ -15,6 +17,17 @@ struct AccessibilityBinding {
     let label: String
     let title: String
     let detail: String
+    let frame: CGRect
+    let enabled: Bool
+}
+
+struct SpeculativeControlMatch: Sendable {
+    let elementID: String
+    let role: String
+    let label: String
+    let pid: pid_t
+    let frame: CGRect
+    let normalizedCenter: CGPoint
 }
 
 /// IDs belong to one observation. AX references never enter the model or persistent logs.
@@ -91,8 +104,12 @@ enum AccessibilityContext {
         return NSWorkspace.shared.frontmostApplication
     }
 
-    static func capture(bundleID: String, screenBounds: CGRect? = nil) -> AccessibilitySnapshotResult {
-        clearBindings()
+    static func capture(
+        bundleID: String,
+        screenBounds: CGRect? = nil,
+        includeDock: Bool = true,
+        deadlineBudget: TimeInterval = 0.45
+    ) -> AccessibilitySnapshotResult {
         guard AXIsProcessTrusted() else {
             return AccessibilitySnapshotResult(
                 summaryText: "Accessibility permission is not enabled.",
@@ -108,7 +125,7 @@ enum AccessibilityContext {
         }
 
         let root = AXUIElementCreateApplication(app.processIdentifier)
-        AXUIElementSetMessagingTimeout(root, 0.4)
+        AXUIElementSetMessagingTimeout(root, 0.35)
         // Prompt Electron/Chromium/WebKit apps to expose their full internal accessibility tree.
         _ = AXUIElementSetAttributeValue(root, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
         let effectiveBounds = (screenBounds != nil && !screenBounds!.isEmpty)
@@ -133,7 +150,7 @@ enum AccessibilityContext {
         var secureRects: [CGRect] = []
         var nodes: [String: AccessibilityBinding] = [:]
         var budget = WalkBudget()
-        let observationID = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(4)).lowercased()
+        let deadline = ProcessInfo.processInfo.systemUptime + deadlineBudget
         // Read the focused window before application menus so hidden menu contents
         // cannot consume the control budget for a deeply nested web UI.
         var visited = 0
@@ -141,32 +158,33 @@ enum AccessibilityContext {
         let focusedStatus = AXUIElementCopyAttributeValue(root, kAXFocusedWindowAttribute as CFString, &focusedRef)
         if focusedStatus == .success, let focusedRef, CFGetTypeID(focusedRef) == AXUIElementGetTypeID() {
             let focusedWin = focusedRef as! AXUIElement
-            AXUIElementSetMessagingTimeout(focusedWin, 0.4)
+            AXUIElementSetMessagingTimeout(focusedWin, 0.35)
             walk(focusedWin, depth: 0, screenBounds: effectiveBounds,
                  lines: &lines, secureRects: &secureRects, visited: &visited,
-                 nodes: &nodes, budget: &budget, observationID: observationID)
+                 nodes: &nodes, budget: &budget, deadline: deadline)
             var menuRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(root, kAXMenuBarAttribute as CFString, &menuRef) == .success,
+            if ProcessInfo.processInfo.systemUptime < deadline,
+               AXUIElementCopyAttributeValue(root, kAXMenuBarAttribute as CFString, &menuRef) == .success,
                let menuRef, CFGetTypeID(menuRef) == AXUIElementGetTypeID() {
                 let menuBar = menuRef as! AXUIElement
-                AXUIElementSetMessagingTimeout(menuBar, 0.4)
+                AXUIElementSetMessagingTimeout(menuBar, 0.30)
                 visited = 0
                 walk(menuBar, depth: 0, screenBounds: effectiveBounds,
                      lines: &lines, secureRects: &secureRects, visited: &visited,
-                     nodes: &nodes, budget: &budget, observationID: observationID)
+                     nodes: &nodes, budget: &budget, deadline: deadline + 0.15)
             }
         } else {
             walk(root, depth: 0, screenBounds: effectiveBounds, lines: &lines, secureRects: &secureRects, visited: &visited,
-                 nodes: &nodes, budget: &budget, observationID: observationID)
+                 nodes: &nodes, budget: &budget, deadline: deadline)
         }
 
         var outputLines = lines
 
         // When operating on the full screen, also include visible Dock icons (even if Dock is on another monitor)
-        if bundleID.isEmpty,
+        if includeDock, bundleID.isEmpty,
            let dock = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == "com.apple.dock" }) {
             let dockRoot = AXUIElementCreateApplication(dock.processIdentifier)
-            AXUIElementSetMessagingTimeout(dockRoot, 0.4)
+            AXUIElementSetMessagingTimeout(dockRoot, 0.30)
             var dockLines: [String] = []
             collectDockItems(dockRoot, depth: 0, screenBounds: effectiveBounds, lines: &dockLines)
             if !dockLines.isEmpty {
@@ -177,11 +195,244 @@ enum AccessibilityContext {
             }
         }
 
+        // Swap atomically at the end so concurrent reads never see an empty binding map.
         bindings.lock.withLock { bindings.nodes = nodes }
         return AccessibilitySnapshotResult(
             summaryText: outputLines.joined(separator: "\n"),
-            secureFieldRects: secureRects
+            secureFieldRects: secureRects,
+            appPID: app.processIdentifier,
+            appBundleID: app.bundleIdentifier
         )
+    }
+
+    /// Resolves a predicted control against the latest live AX binding snapshot.
+    /// Enforces strict role filtering, non-secure/enabled checks, and ambiguity rejection.
+    static func resolveSpeculativeControl(
+        expectedTarget: String?,
+        expectedRole: String?,
+        kind: ActionKind,
+        screenBounds: CGRect
+    ) -> SpeculativeControlMatch? {
+        guard screenBounds.width > 0, screenBounds.height > 0 else { return nil }
+
+        func normalizeQuery(_ raw: String?) -> String {
+            guard var text = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else {
+                return ""
+            }
+            if text.hasPrefix("AX"), let colon = text.firstIndex(of: ":") {
+                text = String(text[text.index(after: colon)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            return text.lowercased()
+        }
+
+        func compactText(_ text: String) -> String {
+            String(text.lowercased().filter { !$0.isWhitespace && !$0.isPunctuation })
+        }
+
+        func roleAllowed(_ actualRole: String, expected: String?) -> Bool {
+            if kind == .type && !textInputRoles.contains(actualRole) {
+                return false
+            }
+            guard let rawExpected = expected?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  !rawExpected.isEmpty else {
+                return true
+            }
+            switch rawExpected {
+            case "input", "text", "textfield", "textarea", "search", "composer",
+                 "axtextfield", "axtextarea", "axsearchfield", "axcombobox":
+                return textInputRoles.contains(actualRole)
+            case "button", "axbutton":
+                return ["AXButton", "AXPopUpButton", "AXRadioButton", "AXTabButton"].contains(actualRole)
+            case "menuitem", "menu_item", "menu", "axmenuitem", "axmenubaritem":
+                return ["AXMenuItem", "AXMenuBarItem"].contains(actualRole)
+            case "tab", "axtabbutton":
+                return ["AXTabButton", "AXRadioButton", "AXButton"].contains(actualRole)
+            case "link", "axlink":
+                return ["AXLink", "AXButton"].contains(actualRole)
+            case "checkbox", "axcheckbox":
+                return actualRole == "AXCheckBox"
+            case "radio", "axradiobutton":
+                return actualRole == "AXRadioButton"
+            default:
+                return actualRole.caseInsensitiveCompare(rawExpected) == .orderedSame
+            }
+        }
+
+        func makeMatch(id: String, binding: AccessibilityBinding) -> SpeculativeControlMatch {
+            let nx = min(max((binding.frame.midX - screenBounds.minX) / screenBounds.width, 0.0), 1.0)
+            let ny = min(max((binding.frame.midY - screenBounds.minY) / screenBounds.height, 0.0), 1.0)
+            return SpeculativeControlMatch(
+                elementID: id,
+                role: binding.role,
+                label: binding.label,
+                pid: binding.pid,
+                frame: binding.frame,
+                normalizedCenter: CGPoint(x: nx, y: ny)
+            )
+        }
+
+        let query = normalizeQuery(expectedTarget)
+        let compactQuery = compactText(query)
+        let genericInputLabels: Set<String> = ["输入框", "input", "message", "text", "composer", "search"]
+
+        return bindings.lock.withLock {
+            let candidates = bindings.nodes.filter { _, b in
+                b.enabled
+                    && b.role != "AXSecureTextField"
+                    && interactiveRoles.contains(b.role)
+                    && b.frame.width > 4 && b.frame.height > 4
+                    && b.frame.intersects(screenBounds)
+                    && roleAllowed(b.role, expected: expectedRole)
+            }
+            guard !candidates.isEmpty else { return nil }
+
+            // Safe single-text-input match when `.type` omits target or uses a generic placeholder.
+            if kind == .type && (query.isEmpty || genericInputLabels.contains(query)) {
+                let textInputs = candidates.filter { textInputRoles.contains($0.value.role) }
+                if textInputs.count == 1, let only = textInputs.first {
+                    return makeMatch(id: only.key, binding: only.value)
+                }
+                if query.isEmpty {
+                    return nil
+                }
+            }
+
+            guard !query.isEmpty else { return nil }
+
+            var bestTier = 0
+            var bestLenDiff = Int.max
+            var bestMatches: [(id: String, binding: AccessibilityBinding)] = []
+
+            for (id, binding) in candidates {
+                var candidateTier = 0
+                var candidateLenDiff = Int.max
+                for rawText in [binding.label, binding.title, binding.detail] {
+                    let cand = rawText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    guard !cand.isEmpty else { continue }
+                    let compactCand = compactText(cand)
+                    let tier: Int
+                    if cand == query {
+                        tier = 3
+                    } else if !compactQuery.isEmpty && compactCand == compactQuery {
+                        tier = 2
+                    } else if query.count >= 2 && (cand.contains(query) || (!compactQuery.isEmpty && compactQuery.count >= 2 && compactCand.contains(compactQuery))) {
+                        tier = 1
+                    } else {
+                        tier = 0
+                    }
+                    if tier > 0 {
+                        let diff = abs(cand.count - query.count)
+                        if tier > candidateTier || (tier == candidateTier && diff < candidateLenDiff) {
+                            candidateTier = tier
+                            candidateLenDiff = diff
+                        }
+                    }
+                }
+                guard candidateTier > 0 else { continue }
+                if candidateTier > bestTier || (candidateTier == bestTier && candidateLenDiff < bestLenDiff) {
+                    bestTier = candidateTier
+                    bestLenDiff = candidateLenDiff
+                    bestMatches = [(id, binding)]
+                } else if candidateTier == bestTier && candidateLenDiff == bestLenDiff {
+                    bestMatches.append((id, binding))
+                }
+            }
+
+            guard !bestMatches.isEmpty else { return nil }
+            if bestMatches.count > 1 {
+                let firstCenter = CGPoint(x: bestMatches[0].binding.frame.midX, y: bestMatches[0].binding.frame.midY)
+                let hasDistinctDuplicate = bestMatches.dropFirst().contains { other in
+                    let otherCenter = CGPoint(x: other.binding.frame.midX, y: other.binding.frame.midY)
+                    return hypot(otherCenter.x - firstCenter.x, otherCenter.y - firstCenter.y) > 24
+                }
+                if hasDistinctDuplicate {
+                    return nil
+                }
+            }
+            return makeMatch(id: bestMatches[0].id, binding: bestMatches[0].binding)
+        }
+    }
+
+    /// Returns true only when the target app's currently focused element is an enabled,
+    /// non-secure text input control.
+    static func hasFocusedNonSecureTextInput(bundleID: String) -> Bool {
+        guard AXIsProcessTrusted(), let app = resolveTargetApplication(bundleID: bundleID) else {
+            return false
+        }
+        let root = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(root, 0.20)
+        var focusedRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(root, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+              let focusedRef, CFGetTypeID(focusedRef) == AXUIElementGetTypeID() else {
+            return false
+        }
+        let node = focusedRef as! AXUIElement
+        AXUIElementSetMessagingTimeout(node, 0.20)
+        var roleRef: CFTypeRef?
+        AXUIElementCopyAttributeValue(node, kAXRoleAttribute as CFString, &roleRef)
+        let role = roleRef as? String ?? ""
+        var subroleRef: CFTypeRef?
+        AXUIElementCopyAttributeValue(node, kAXSubroleAttribute as CFString, &subroleRef)
+        let subrole = subroleRef as? String ?? ""
+        guard role != "AXSecureTextField", subrole != "AXSecureTextField", textInputRoles.contains(role) else {
+            return false
+        }
+        var enabledRef: CFTypeRef?
+        AXUIElementCopyAttributeValue(node, kAXEnabledAttribute as CFString, &enabledRef)
+        return (enabledRef as? NSNumber)?.boolValue ?? true
+    }
+
+    static func summaryContainsTarget(_ summary: String, target: String) -> Bool {
+        let trimmed = target.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2 else { return false }
+        return summary.localizedCaseInsensitiveContains(trimmed)
+    }
+
+    /// Lightweight helper that locates visible password/secure text fields without overwriting active `bindings`.
+    static func secureFieldRects(bundleID: String) -> [CGRect] {
+        guard AXIsProcessTrusted(), let app = resolveTargetApplication(bundleID: bundleID) else {
+            return []
+        }
+        let root = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(root, 0.25)
+        var target: AXUIElement = root
+        var focusedRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(root, kAXFocusedWindowAttribute as CFString, &focusedRef) == .success,
+           let focusedRef, CFGetTypeID(focusedRef) == AXUIElementGetTypeID() {
+            target = (focusedRef as! AXUIElement)
+            AXUIElementSetMessagingTimeout(target, 0.25)
+        }
+        var rects: [CGRect] = []
+        var visited = 0
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.20
+
+        func scan(_ node: AXUIElement, depth: Int) {
+            guard depth < 32, visited < 800, ProcessInfo.processInfo.systemUptime < deadline else { return }
+            visited += 1
+            AXUIElementSetMessagingTimeout(node, 0.15)
+            var roleValue: CFTypeRef?
+            AXUIElementCopyAttributeValue(node, kAXRoleAttribute as CFString, &roleValue)
+            let role = roleValue as? String ?? ""
+            var subroleValue: CFTypeRef?
+            if role == "AXTextField" || role == "AXSecureTextField" {
+                AXUIElementCopyAttributeValue(node, kAXSubroleAttribute as CFString, &subroleValue)
+                let subrole = subroleValue as? String ?? ""
+                if role == "AXSecureTextField" || subrole == "AXSecureTextField" {
+                    if let frame = elementFrame(node), frame.width > 1, frame.height > 1 {
+                        rects.append(frame)
+                    }
+                    return
+                }
+            }
+            var childrenValue: CFTypeRef?
+            AXUIElementCopyAttributeValue(node, kAXChildrenAttribute as CFString, &childrenValue)
+            guard let children = childrenValue as? [AXUIElement] else { return }
+            for child in children.prefix(60) {
+                scan(child, depth: depth + 1)
+            }
+        }
+        scan(target, depth: 0)
+        return rects
     }
 
     /// Returns the on-screen frame of a visible Dock icon matching any of `aliases`,
@@ -199,12 +450,20 @@ enum AccessibilityContext {
             .filter { !$0.isEmpty }
         guard !needles.isEmpty else { return nil }
         let dockRoot = AXUIElementCreateApplication(dock.processIdentifier)
-        AXUIElementSetMessagingTimeout(dockRoot, 0.35)
-        let effectiveBounds = screenBounds.isEmpty ? CGDisplayBounds(CGMainDisplayID()) : screenBounds
-        let visibleBounds = effectiveBounds.insetBy(dx: 2, dy: 2)
+        AXUIElementSetMessagingTimeout(dockRoot, 0.30)
+        var displays = [CGDirectDisplayID](repeating: 0, count: 16)
+        var displayCount: UInt32 = 0
+        let allScreenBounds: [CGRect]
+        if CGGetActiveDisplayList(16, &displays, &displayCount) == .success, displayCount > 0 {
+            allScreenBounds = displays.prefix(Int(displayCount)).map { CGDisplayBounds($0).insetBy(dx: 2, dy: 2) }
+        } else {
+            let fallback = screenBounds.isEmpty ? CGDisplayBounds(CGMainDisplayID()) : screenBounds
+            allScreenBounds = [fallback.insetBy(dx: 2, dy: 2)]
+        }
 
         func search(_ node: AXUIElement, depth: Int) -> CGRect? {
             guard depth < 4 else { return nil }
+            AXUIElementSetMessagingTimeout(node, 0.25)
             var roleValue: CFTypeRef?
             AXUIElementCopyAttributeValue(node, kAXRoleAttribute as CFString, &roleValue)
             let role = roleValue as? String ?? ""
@@ -214,9 +473,11 @@ enum AccessibilityContext {
                 let title = (titleValue as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 if !title.isEmpty, needles.contains(where: { $0 == title }) {
                     if let frame = elementFrame(node),
-                       frame.width > 16, frame.height > 16,
-                       visibleBounds.contains(CGPoint(x: frame.midX, y: frame.midY)) {
-                        return frame
+                       frame.width > 16, frame.height > 16 {
+                        let center = CGPoint(x: frame.midX, y: frame.midY)
+                        if allScreenBounds.contains(where: { $0.contains(center) }) {
+                            return frame
+                        }
                     }
                 }
                 return nil
@@ -304,82 +565,90 @@ enum AccessibilityContext {
         visited: inout Int,
         nodes: inout [String: AccessibilityBinding],
         budget: inout WalkBudget,
-        observationID: String
+        deadline: TimeInterval
     ) {
-        guard depth < 40, visited < 2500 else { return }
+        guard depth < 40, visited < 2500, ProcessInfo.processInfo.systemUptime < deadline else { return }
         visited += 1
+        AXUIElementSetMessagingTimeout(node, 0.25)
 
         var roleValue: CFTypeRef?
         AXUIElementCopyAttributeValue(node, kAXRoleAttribute as CFString, &roleValue)
         let role = roleValue as? String ?? "element"
-        let frame = elementFrame(node)
-        if (role == "AXMenu" || role == "AXMenuItem"),
-           !isVisibleMenu(frame: frame, screenBounds: screenBounds) { return }
 
-        var subroleValue: CFTypeRef?
-        AXUIElementCopyAttributeValue(node, kAXSubroleAttribute as CFString, &subroleValue)
-        let subrole = subroleValue as? String ?? ""
-
-        let isSecure = role == "AXSecureTextField" || subrole == "AXSecureTextField"
-        if isSecure {
-            if let rect = frame, rect.width > 1, rect.height > 1 {
-                secureRects.append(rect)
+        let isTextFieldCandidate = (role == "AXTextField" || role == "AXSecureTextField")
+        if isTextFieldCandidate {
+            var subroleValue: CFTypeRef?
+            AXUIElementCopyAttributeValue(node, kAXSubroleAttribute as CFString, &subroleValue)
+            let subrole = subroleValue as? String ?? ""
+            if role == "AXSecureTextField" || subrole == "AXSecureTextField" {
+                if let rect = elementFrame(node), rect.width > 1, rect.height > 1 {
+                    secureRects.append(rect)
+                }
+                if budget.interactiveCount < budget.maxInteractive {
+                    budget.interactiveCount += 1
+                    lines.append("AXSecureTextField: [REDACTED]")
+                }
+                return
             }
-            if budget.interactiveCount < budget.maxInteractive {
-                budget.interactiveCount += 1
-                lines.append("AXSecureTextField: [REDACTED]")
-            }
-            return
         }
 
-        var titleValue: CFTypeRef?
-        AXUIElementCopyAttributeValue(node, kAXTitleAttribute as CFString, &titleValue)
-        var descValue: CFTypeRef?
-        AXUIElementCopyAttributeValue(node, kAXDescriptionAttribute as CFString, &descValue)
-        var valueValue: CFTypeRef?
-        AXUIElementCopyAttributeValue(node, kAXValueAttribute as CFString, &valueValue)
-
-        let labels = [titleValue, descValue, valueValue].compactMap { value -> String? in
-            guard let text = value as? String else { return nil }
-            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? nil : trimmed
-        }
-        let trimmed = labels.first ?? (textInputRoles.contains(role) ? "(unlabelled \(role))" : "")
+        let isMenuNode = (role == "AXMenu" || role == "AXMenuItem")
         let isInteractive = interactiveRoles.contains(role)
-        let withinBudget: Bool = {
-            if isInteractive {
-                return budget.interactiveCount < budget.maxInteractive
-            }
-            guard budget.passiveCount < budget.maxPassive else { return false }
-            return !budget.seenLabels.contains(String(trimmed.prefix(60)))
-        }()
+        let shouldInspectAttributes = shouldDescribe(role: role)
+            && (isInteractive ? budget.interactiveCount < budget.maxInteractive : budget.passiveCount < budget.maxPassive)
 
-        if withinBudget, shouldDescribe(role: role), !trimmed.isEmpty,
-           let coord = normalizedCenterTag(forFrame: frame, in: screenBounds) {
-            let value = (valueValue as? String) ?? (valueValue as? NSNumber)?.stringValue
-            var selectedRef: CFTypeRef?
-            AXUIElementCopyAttributeValue(node, kAXSelectedAttribute as CFString, &selectedRef)
-            let selected = (selectedRef as? NSNumber)?.boolValue
-            let detail = stateDetails(label: trimmed, description: descValue as? String, value: value, selected: selected)
-            let id = "\(nodes.count + 1)"
-            var enabledRef: CFTypeRef?
-            AXUIElementCopyAttributeValue(node, kAXEnabledAttribute as CFString, &enabledRef)
-            let enabled = (enabledRef as? NSNumber)?.boolValue ?? true
-            let title = titleValue as? String ?? ""
-            let description = descValue as? String ?? ""
-            var pid: pid_t = 0
-            AXUIElementGetPid(node, &pid)
-            nodes[id] = AccessibilityBinding(node: node, pid: pid, role: role, label: trimmed,
-                                              title: title, detail: description)
-            let maxLabelLen = isInteractive ? 80 : 60
-            let disabledTag = enabled ? "" : " [enabled=false]"
-            lines.append("[id=\(id)] \(role): \(trimmed.prefix(maxLabelLen))\(detail)\(disabledTag) \(coord)")
-            if isInteractive {
-                budget.interactiveCount += 1
-                budget.seenLabels.insert(String(trimmed.prefix(60)))
-            } else {
-                budget.passiveCount += 1
-                budget.seenLabels.insert(String(trimmed.prefix(60)))
+        var cachedFrame: CGRect?
+        if isMenuNode {
+            cachedFrame = elementFrame(node)
+            if !isVisibleMenu(frame: cachedFrame, screenBounds: screenBounds) { return }
+        }
+
+        if shouldInspectAttributes {
+            let frame = cachedFrame ?? elementFrame(node)
+            var titleValue: CFTypeRef?
+            AXUIElementCopyAttributeValue(node, kAXTitleAttribute as CFString, &titleValue)
+            var descValue: CFTypeRef?
+            AXUIElementCopyAttributeValue(node, kAXDescriptionAttribute as CFString, &descValue)
+            var valueValue: CFTypeRef?
+            AXUIElementCopyAttributeValue(node, kAXValueAttribute as CFString, &valueValue)
+
+            let labels = [titleValue, descValue, valueValue].compactMap { value -> String? in
+                guard let text = value as? String else { return nil }
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : trimmed
+            }
+            let trimmed = labels.first ?? (textInputRoles.contains(role) ? "(unlabelled \(role))" : "")
+            let isUnique = isInteractive || !budget.seenLabels.contains(String(trimmed.prefix(60)))
+
+            if isUnique, !trimmed.isEmpty,
+               let resolvedFrame = frame,
+               let coord = normalizedCenterTag(forFrame: resolvedFrame, in: screenBounds) {
+                let value = (valueValue as? String) ?? (valueValue as? NSNumber)?.stringValue
+                var selectedRef: CFTypeRef?
+                AXUIElementCopyAttributeValue(node, kAXSelectedAttribute as CFString, &selectedRef)
+                let selected = (selectedRef as? NSNumber)?.boolValue
+                let detail = stateDetails(label: trimmed, description: descValue as? String, value: value, selected: selected)
+                let id = "\(nodes.count + 1)"
+                var enabledRef: CFTypeRef?
+                AXUIElementCopyAttributeValue(node, kAXEnabledAttribute as CFString, &enabledRef)
+                let enabled = (enabledRef as? NSNumber)?.boolValue ?? true
+                let title = titleValue as? String ?? ""
+                let description = descValue as? String ?? ""
+                var pid: pid_t = 0
+                AXUIElementGetPid(node, &pid)
+                nodes[id] = AccessibilityBinding(node: node, pid: pid, role: role, label: trimmed,
+                                                 title: title, detail: description,
+                                                 frame: resolvedFrame, enabled: enabled)
+                let maxLabelLen = isInteractive ? 80 : 60
+                let disabledTag = enabled ? "" : " [enabled=false]"
+                lines.append("[id=\(id)] \(role): \(trimmed.prefix(maxLabelLen))\(detail)\(disabledTag) \(coord)")
+                if isInteractive {
+                    budget.interactiveCount += 1
+                    budget.seenLabels.insert(String(trimmed.prefix(60)))
+                } else {
+                    budget.passiveCount += 1
+                    budget.seenLabels.insert(String(trimmed.prefix(60)))
+                }
             }
         }
 
@@ -388,7 +657,7 @@ enum AccessibilityContext {
         guard let children = childrenValue as? [AXUIElement] else { return }
         for child in children.prefix(80) {
             walk(child, depth: depth + 1, screenBounds: screenBounds, lines: &lines, secureRects: &secureRects, visited: &visited,
-                 nodes: &nodes, budget: &budget, observationID: observationID)
+                 nodes: &nodes, budget: &budget, deadline: deadline)
         }
     }
 
@@ -415,9 +684,14 @@ enum AccessibilityContext {
         let removed = before.subtracting(after).sorted().prefix(12)
         let added = after.subtracting(before).sorted().prefix(12)
         guard !removed.isEmpty || !added.isEmpty else { return nil }
-        return "Observed UI changes (not task completion):\n"
-            + removed.map { "Removed or changed: \($0)" }.joined(separator: "\n")
-            + "\n" + added.map { "Added or changed: \($0)" }.joined(separator: "\n")
+        var sections: [String] = ["Observed UI changes (not task completion):"]
+        if !removed.isEmpty {
+            sections.append(contentsOf: removed.map { "Removed or changed: \($0)" })
+        }
+        if !added.isEmpty {
+            sections.append(contentsOf: added.map { "Added or changed: \($0)" })
+        }
+        return sections.joined(separator: "\n")
     }
 
     static func isVisibleMenu(frame: CGRect?, screenBounds: CGRect) -> Bool {

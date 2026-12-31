@@ -13,7 +13,10 @@ enum InstantCommandRouter {
         let normalized = rawTask
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
+            .replacingOccurrences(of: ".", with: "")
             .replacingOccurrences(of: "。", with: "")
+            .replacingOccurrences(of: "?", with: "")
+            .replacingOccurrences(of: "？", with: "")
             .replacingOccurrences(of: "!", with: "")
             .replacingOccurrences(of: "！", with: "")
             .replacingOccurrences(of: "一下", with: "")

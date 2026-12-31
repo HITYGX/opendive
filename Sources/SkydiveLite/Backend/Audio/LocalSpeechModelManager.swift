@@ -12,7 +12,7 @@ enum LocalSpeechModelManager {
         let folder: String
         let repo: String
         let revision: String
-        let files: [(name: String, expectedBytes: Int64)]
+        let files: [(name: String, expectedBytes: Int64?)]
     }
 
     static let specs: [String: Spec] = [
@@ -28,8 +28,8 @@ enum LocalSpeechModelManager {
                 ("encoder-model.int8.onnx", 652_183_999)
             ]
         ),
-        "canary-180m": Spec(
-            id: "canary-180m",
+        "canary-180m-flash": Spec(
+            id: "canary-180m-flash",
             folder: "canary-180m-flash-mix",
             repo: "istupakov/canary-180m-flash-onnx",
             revision: "a9b578f6113a23995e1e75224ead44db1582e74b",
@@ -44,8 +44,8 @@ enum LocalSpeechModelManager {
             repo: "onnx-community/whisper-small",
             revision: "main",
             files: [
-                ("config.json", 1_900),
-                ("tokenizer.json", 2_480_000)
+                ("config.json", nil),
+                ("tokenizer.json", nil)
             ]
         ),
         "whisper-turbo": Spec(
@@ -54,8 +54,8 @@ enum LocalSpeechModelManager {
             repo: "onnx-community/whisper-large-v3-turbo",
             revision: "main",
             files: [
-                ("config.json", 1_900),
-                ("tokenizer.json", 2_710_000)
+                ("config.json", nil),
+                ("tokenizer.json", nil)
             ]
         )
     ]
@@ -90,7 +90,10 @@ enum LocalSpeechModelManager {
         return candidates.contains { dir in
             spec.files.allSatisfy { file in
                 let path = dir.appendingPathComponent(file.name).path
-                return fm.fileExists(atPath: path)
+                guard let size = (try? fm.attributesOfItem(atPath: path)[.size] as? Int64) else {
+                    return false
+                }
+                return size > 0
             }
         }
     }
@@ -131,33 +134,51 @@ enum LocalSpeechModelManager {
         let targetDir = modelsRootURL.appendingPathComponent(spec.folder, isDirectory: true)
         try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
 
-        let totalExpected = max(1, spec.files.reduce(Int64(0)) { $0 + $1.expectedBytes })
+        let totalExpected = max(1, spec.files.reduce(Int64(0)) { $0 + ($1.expectedBytes ?? 0) })
         var completedBase: Int64 = 0
+        var preferredSourceLabel: String?
 
-        for file in spec.files {
+        for (index, file) in spec.files.enumerated() {
             try Task.checkCancellation()
             let destURL = targetDir.appendingPathComponent(file.name)
-            if FileManager.default.fileExists(atPath: destURL.path) {
-                completedBase += file.expectedBytes
-                onProgress(min(0.99, Double(completedBase) / Double(totalExpected)))
+            if let existingSize = (try? FileManager.default.attributesOfItem(atPath: destURL.path)[.size] as? Int64), existingSize > 0 {
+                completedBase += file.expectedBytes ?? existingSize
+                let frac = totalExpected > 1 ? Double(completedBase) / Double(totalExpected) : Double(index + 1) / Double(spec.files.count)
+                onProgress(min(0.99, frac))
                 continue
             }
-            guard let source = await selectSource(repo: spec.repo, revision: spec.revision, file: file.name) else {
+            let source: DownloadSource
+            if let cachedLabel = preferredSourceLabel,
+               let url = candidateURL(repo: spec.repo, revision: spec.revision, file: file.name, source: cachedLabel) {
+                source = DownloadSource(label: cachedLabel, url: url)
+            } else if let selected = await selectSource(repo: spec.repo, revision: spec.revision, file: file.name) {
+                preferredSourceLabel = selected.label
+                source = selected
+            } else {
                 throw NSError(domain: "LocalSpeechModelManager", code: 2, userInfo: [NSLocalizedDescriptionKey: "Neither Hugging Face nor hf-mirror is reachable for \(file.name)"])
             }
             onSource(source.label)
             let base = completedBase
+            let fileIndex = index
+            let fileCount = spec.files.count
             let fileWritten = try await FastFileDownloader.download(
                 from: source.url,
                 to: destURL,
                 expectedSize: file.expectedBytes,
                 timeoutInterval: 1800
-            ) { written, _ in
-                let overall = Double(base + written) / Double(totalExpected)
+            ) { written, total in
+                let overall: Double
+                if totalExpected > 1 {
+                    overall = Double(base + written) / Double(totalExpected)
+                } else {
+                    let fileFrac = total > 0 ? Double(written) / Double(total) : 0.5
+                    overall = (Double(fileIndex) + fileFrac) / Double(max(1, fileCount))
+                }
                 onProgress(min(0.99, max(0.02, overall)))
             }
-            completedBase += max(fileWritten, file.expectedBytes)
-            onProgress(min(0.99, Double(completedBase) / Double(totalExpected)))
+            completedBase += max(fileWritten, file.expectedBytes ?? 0)
+            let frac = totalExpected > 1 ? Double(completedBase) / Double(totalExpected) : Double(index + 1) / Double(fileCount)
+            onProgress(min(0.99, frac))
         }
         onProgress(1.0)
         logger.info("Downloaded speech model \(id, privacy: .public) to \(targetDir.path, privacy: .public)")
@@ -165,9 +186,11 @@ enum LocalSpeechModelManager {
 
     static func delete(id: String) throws {
         guard let spec = specs[id] else { return }
-        let targetDir = modelsRootURL.appendingPathComponent(spec.folder, isDirectory: true)
-        if FileManager.default.fileExists(atPath: targetDir.path) {
-            try FileManager.default.removeItem(at: targetDir)
+        for root in [modelsRootURL, freefallModelsRootURL] {
+            let targetDir = root.appendingPathComponent(spec.folder, isDirectory: true)
+            if FileManager.default.fileExists(atPath: targetDir.path) {
+                try FileManager.default.removeItem(at: targetDir)
+            }
         }
         logger.info("Deleted speech model \(id, privacy: .public)")
     }

@@ -27,6 +27,7 @@ final class UserTakeoverMonitor {
     private var localMonitor: Any?
     private var monitorID: UUID?
     private var expectedCursor: CGPoint?
+    var isAgentMovingPointer = false
     private(set) var triggered = false
     var onInput: (@Sendable () -> Void)?
     private let enabled: Bool
@@ -36,8 +37,19 @@ final class UserTakeoverMonitor {
     }
 
     deinit {
-        if let globalMonitor { NSEvent.removeMonitor(globalMonitor) }
-        if let localMonitor { NSEvent.removeMonitor(localMonitor) }
+        let gm = globalMonitor
+        let lm = localMonitor
+        if gm != nil || lm != nil {
+            if Thread.isMainThread {
+                if let gm { NSEvent.removeMonitor(gm) }
+                if let lm { NSEvent.removeMonitor(lm) }
+            } else {
+                DispatchQueue.main.async {
+                    if let gm { NSEvent.removeMonitor(gm) }
+                    if let lm { NSEvent.removeMonitor(lm) }
+                }
+            }
+        }
     }
 
     func start() {
@@ -55,7 +67,7 @@ final class UserTakeoverMonitor {
             guard event.cgEvent?.getIntegerValueField(.eventSourceUserData) != ActionExecutor.syntheticEventTag else { return }
             let mouseMoved = event.type == .mouseMoved
             Task { @MainActor [weak self] in
-                guard let self, self.monitorID == id else { return }
+                guard let self, self.monitorID == id, !self.triggered else { return }
                 if mouseMoved, !self.checkTakeover() { return }
                 self.triggered = true
                 self.onInput?()
@@ -75,10 +87,13 @@ final class UserTakeoverMonitor {
     func checkTakeover() -> Bool {
         guard enabled else { return false }
         if triggered { return true }
+        // During active synthetic pointer glides, rely on untagged NSEvent detection
+        // rather than comparing async CGEvent locations (which can lag >20pt on ProMotion/fast glides).
+        if isAgentMovingPointer { return false }
         if let expected = expectedCursor, let current = currentMouseLocation() {
             let dx = current.x - expected.x
             let dy = current.y - expected.y
-            if hypot(dx, dy) > 20 {
+            if hypot(dx, dy) > 28 {
                 triggered = true
                 return true
             }
@@ -173,17 +188,28 @@ enum ActionExecutor {
             apiFeedback("human-open-app", action: action)
         case .wait:
             let seconds = action.seconds ?? 0.1
-            try await sleepCheckingTakeover(seconds: seconds.isFinite ? min(max(seconds, 0.05), 5) : 0.1,
+            try await sleepCheckingTakeover(seconds: seconds.isFinite ? min(max(seconds, 0.05), 15.0) : 0.1,
                                            monitor: takeoverMonitor)
         case .pressElement, .focusElement, .click, .doubleClick, .rightClick:
             let targetPoint: CGPoint
             var resolvedNode: AXUIElement?
-            if let id = action.elementID, !id.isEmpty,
-               let node = try? apiTarget(action, bounds: screenBounds, capturedTarget: capturedTarget),
-               let frame = AccessibilityContext.elementFrame(node),
-               frame.width > 1, frame.height > 1 {
-                resolvedNode = node
-                targetPoint = humanAimPoint(in: frame)
+            if let id = action.elementID, !id.isEmpty {
+                let node = try apiTarget(
+                    action,
+                    bounds: screenBounds,
+                    capturedTarget: capturedTarget,
+                    isAppScoped: settings.sharedCaptureSource == "app"
+                )
+                if let frame = AccessibilityContext.elementFrame(node),
+                   frame.width > 1, frame.height > 1 {
+                    resolvedNode = node
+                    targetPoint = humanAimPoint(in: frame)
+                } else if let fallback = resolveFallbackPoint(for: action, in: screenBounds) {
+                    try verifyPointIsNotSecureField(fallback, appPID: capturedTarget?.appPID)
+                    targetPoint = fallback
+                } else {
+                    throw AgentError.targetContextChanged("无法定位目标控件坐标，请重新观察")
+                }
             } else if let fallback = resolveFallbackPoint(for: action, in: screenBounds) {
                 try verifyPointIsNotSecureField(fallback, appPID: capturedTarget?.appPID)
                 targetPoint = fallback
@@ -196,7 +222,14 @@ enum ActionExecutor {
         case .type:
             let text = action.value ?? ""
             var resolvedNode: AXUIElement?
-            if let node = try? apiTarget(action, bounds: screenBounds, capturedTarget: capturedTarget, allowFocused: false) {
+            if let id = action.elementID, !id.isEmpty {
+                let node = try apiTarget(
+                    action,
+                    bounds: screenBounds,
+                    capturedTarget: capturedTarget,
+                    allowFocused: false,
+                    isAppScoped: settings.sharedCaptureSource == "app"
+                )
                 resolvedNode = node
                 // Only click to focus when the element is an actual leaf text control;
                 // never click the geometric center of a canvas/scroll container (which would
@@ -212,6 +245,7 @@ enum ActionExecutor {
                 try await sendMouseClick(at: explicitPoint, kind: .click, settings: settings, monitor: takeoverMonitor)
                 try await sleepCheckingTakeover(seconds: Double.random(in: 0.10...0.16), monitor: takeoverMonitor)
             }
+            try verifyFocusedElementIsNotSecureField(appPID: capturedTarget?.appPID)
             try await sendUnicodeText(text, settings: settings, monitor: takeoverMonitor)
             try await sleepCheckingTakeover(seconds: Double.random(in: 0.06...0.11), monitor: takeoverMonitor)
             apiFeedback("cg-type", action: action, node: resolvedNode)
@@ -225,6 +259,20 @@ enum ActionExecutor {
             let point = resolveFallbackPoint(for: action, in: screenBounds)
             try await sendScroll(deltaY: action.deltaY ?? -3, at: point, settings: settings, monitor: takeoverMonitor)
             apiFeedback("cg-scroll", action: action)
+        case .drag:
+            guard let fx = action.fromX, let fy = action.fromY,
+                  let tx = action.toX, let ty = action.toY,
+                  screenBounds.width > 0, screenBounds.height > 0 else {
+                throw AgentError.invalidAction("拖拽坐标无效")
+            }
+            let startPoint = CGPoint(x: screenBounds.minX + CGFloat(fx) * screenBounds.width,
+                                     y: screenBounds.minY + CGFloat(fy) * screenBounds.height)
+            let endPoint = CGPoint(x: screenBounds.minX + CGFloat(tx) * screenBounds.width,
+                                   y: screenBounds.minY + CGFloat(ty) * screenBounds.height)
+            try verifyPointIsNotSecureField(startPoint, appPID: capturedTarget?.appPID)
+            try verifyPointIsNotSecureField(endPoint, appPID: capturedTarget?.appPID)
+            try await sendMouseDrag(from: startPoint, to: endPoint, settings: settings, monitor: takeoverMonitor)
+            apiFeedback("cg-drag", action: action)
         }
     }
 
@@ -275,14 +323,18 @@ enum ActionExecutor {
 
     @MainActor
     private static func apiTarget(_ action: PlannedAction, bounds: CGRect, capturedTarget: CapturedTarget?,
-                                  allowFocused: Bool = false) throws -> AXUIElement {
+                                  allowFocused: Bool = false, isAppScoped: Bool = false) throws -> AXUIElement {
         let node: AXUIElement
         var bindingIsMenu = false
+        var resolvedFromCurrentBinding = false
+        var bindingPID: pid_t = 0
         if let id = action.elementID, !id.isEmpty {
             guard let binding = AccessibilityContext.binding(for: id) else {
                 throw AgentError.targetContextChanged("stale_target: 控件编号不属于当前观察，请使用新列表")
             }
             node = binding.node
+            bindingPID = binding.pid
+            resolvedFromCurrentBinding = true
             AXUIElementSetMessagingTimeout(node, 0.4)
             bindingIsMenu = ["AXMenuBarItem", "AXMenuItem"].contains(binding.role)
             guard (apiValue(node, kAXRoleAttribute) as? String) == binding.role,
@@ -340,18 +392,43 @@ enum ActionExecutor {
             throw AgentError.targetContextChanged("动作需要当前观察的 element_id")
         }
         try requireOrdinaryEnabledNode(node)
+        if isSecureNodeOrAncestor(node) {
+            throw ExecutionInterruption.blocked("禁止自动操作密码或敏感凭据控件")
+        }
         var pid: pid_t = 0
-        guard AXUIElementGetPid(node, &pid) == .success,
-              pid == (capturedTarget?.appPID ?? NSWorkspace.shared.frontmostApplication?.processIdentifier) else {
-            throw AgentError.targetContextChanged("控件不属于绑定应用")
+        guard AXUIElementGetPid(node, &pid) == .success else {
+            throw AgentError.targetContextChanged("无法确认目标控件所属进程")
+        }
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        guard pid != ownPID else {
+            throw AgentError.targetContextChanged("目标控件属于助手自身，已跳过")
+        }
+        if resolvedFromCurrentBinding {
+            // Verified bindings captured from this turn's AX tree may legitimately belong to
+            // modal onboarding windows or XPC sheets (e.g. App Store install dialogs) whose
+            // owner PID differs from a background layer-0 window.
+            if isAppScoped, let boundPID = capturedTarget?.appPID, pid != boundPID, pid != bindingPID {
+                throw AgentError.targetContextChanged("控件不属于绑定应用")
+            }
+        } else {
+            guard pid == (capturedTarget?.appPID ?? NSWorkspace.shared.frontmostApplication?.processIdentifier) else {
+                throw AgentError.targetContextChanged("控件不属于绑定应用")
+            }
         }
         guard let frame = AccessibilityContext.elementFrame(node), frame.width > 1, frame.height > 1 else {
             throw AgentError.targetContextChanged("目标控件没有可见区域")
         }
-        if !bindingIsMenu, let capturedTarget, capturedTarget.windowNumber != nil {
-            let liveFrame = try liveCapturedWindowFrame(for: capturedTarget)
-            guard liveFrame.intersects(frame) else {
-                throw AgentError.targetContextChanged("目标控件已移出绑定窗口")
+        if !bindingIsMenu {
+            if resolvedFromCurrentBinding {
+                if !bounds.isEmpty && !bounds.intersects(frame) {
+                    throw AgentError.targetContextChanged("目标控件不在当前屏幕范围内")
+                }
+            } else if let capturedTarget, capturedTarget.windowNumber != nil,
+                      (isAppScoped || pid == capturedTarget.appPID) {
+                let liveFrame = try liveCapturedWindowFrame(for: capturedTarget)
+                guard liveFrame.intersects(frame) else {
+                    throw AgentError.targetContextChanged("目标控件已移出绑定窗口")
+                }
             }
         }
         return node
@@ -434,6 +511,7 @@ enum ActionExecutor {
 
         func findIcon(_ node: AXUIElement, depth: Int) -> CGRect? {
             guard depth < 4 else { return nil }
+            AXUIElementSetMessagingTimeout(node, 0.25)
             let role = apiValue(node, kAXRoleAttribute) as? String ?? ""
             if role == "AXMenuBarItem" {
                 let title = apiValue(node, kAXTitleAttribute) as? String ?? ""
@@ -507,7 +585,8 @@ enum ActionExecutor {
         }
 
         // Try 2: Spotlight human flow
-        var spotlightVisible = isSpotlightWindowVisible()
+        let wasSpotlightAlreadyVisible = isSpotlightWindowVisible()
+        var spotlightVisible = wasSpotlightAlreadyVisible
         if !spotlightVisible {
             try await sendHotkey("cmd+space", monitor: monitor)
             let pollDeadline = ProcessInfo.processInfo.systemUptime + 0.45
@@ -527,6 +606,11 @@ enum ActionExecutor {
 
         if spotlightVisible {
             try await sleepCheckingTakeover(seconds: Double.random(in: 0.18...0.26), monitor: monitor)
+            if wasSpotlightAlreadyVisible {
+                try await sendHotkey("cmd+a", monitor: monitor)
+                try await sendKeyCode(51, flags: [], monitor: monitor)
+                try await sleepCheckingTakeover(seconds: 0.06, monitor: monitor)
+            }
             let rawStem = target.url.deletingPathExtension().lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
             let searchName = rawStem.isEmpty ? target.name : rawStem
             try await sendUnicodeText(searchName, settings: settings, monitor: monitor)
@@ -557,17 +641,38 @@ enum ActionExecutor {
         return try? resolvePoint(for: action, in: bounds)
     }
 
+    private static func isSecureNodeOrAncestor(_ node: AXUIElement) -> Bool {
+        var current: AXUIElement? = node
+        for _ in 0..<6 {
+            guard let el = current else { break }
+            AXUIElementSetMessagingTimeout(el, 0.2)
+            let role = apiValue(el, kAXRoleAttribute) as? String ?? ""
+            let subrole = apiValue(el, kAXSubroleAttribute) as? String ?? ""
+            if role == "AXSecureTextField" || subrole == "AXSecureTextField" {
+                return true
+            }
+            current = apiElement(el, kAXParentAttribute)
+        }
+        return false
+    }
+
     private static func verifyPointIsNotSecureField(_ point: CGPoint, appPID: pid_t? = nil) throws {
         let axRoot = appPID.map { AXUIElementCreateApplication($0) } ?? AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(axRoot, 0.3)
         var hit: AXUIElement?
         if AXUIElementCopyElementAtPosition(axRoot, Float(point.x), Float(point.y), &hit) == .success,
-           let hit {
-            let role = apiValue(hit, kAXRoleAttribute) as? String ?? ""
-            let subrole = apiValue(hit, kAXSubroleAttribute) as? String ?? ""
-            if role == "AXSecureTextField" || subrole == "AXSecureTextField" {
-                throw ExecutionInterruption.blocked("安全策略禁止自动点击密码输入框")
-            }
+           let hit, isSecureNodeOrAncestor(hit) {
+            throw ExecutionInterruption.blocked("安全策略禁止自动点击密码输入框")
+        }
+    }
+
+    @MainActor
+    private static func verifyFocusedElementIsNotSecureField(appPID: pid_t? = nil) throws {
+        guard let pid = appPID ?? NSWorkspace.shared.frontmostApplication?.processIdentifier else { return }
+        let appAX = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appAX, 0.25)
+        if let focused = apiElement(appAX, kAXFocusedUIElementAttribute), isSecureNodeOrAncestor(focused) {
+            throw ExecutionInterruption.blocked("安全策略禁止向密码输入框输入内容")
         }
     }
 
@@ -594,6 +699,8 @@ enum ActionExecutor {
     ) async throws {
         try Task.checkCancellation()
         if monitor.checkTakeover() { throw ExecutionInterruption.userTakeover }
+        monitor.isAgentMovingPointer = true
+        defer { monitor.isAgentMovingPointer = false }
         let src = makeEventSource()
         let start = CGEvent(source: nil)?.location ?? target
         let dx = target.x - start.x
@@ -708,15 +815,25 @@ enum ActionExecutor {
 
             for clickState in 1...clicks {
                 monitor.updateExpectedCursor(point)
+                var isDown = false
+                defer {
+                    if isDown,
+                       let up = CGEvent(mouseEventSource: src, mouseType: upType, mouseCursorPosition: point, mouseButton: button) {
+                        up.setIntegerValueField(.mouseEventClickState, value: Int64(clickState))
+                        postSynthetic(up)
+                    }
+                }
                 if let down = CGEvent(mouseEventSource: src, mouseType: downType, mouseCursorPosition: point, mouseButton: button) {
                     down.setIntegerValueField(.mouseEventClickState, value: Int64(clickState))
                     postSynthetic(down)
+                    isDown = true
                 }
                 try await Task.sleep(for: .milliseconds(Int.random(in: 40...75)))
                 monitor.updateExpectedCursor(point)
                 if let up = CGEvent(mouseEventSource: src, mouseType: upType, mouseCursorPosition: point, mouseButton: button) {
                     up.setIntegerValueField(.mouseEventClickState, value: Int64(clickState))
                     postSynthetic(up)
+                    isDown = false
                 }
                 if clickState < clicks {
                     try await Task.sleep(for: .milliseconds(Int.random(in: 75...115)))
@@ -725,6 +842,96 @@ enum ActionExecutor {
             try await Task.sleep(for: .milliseconds(Int.random(in: 40...70)))
         }
         ExecutionTrace.current?.record("cg_mouse_click", ["x": Double(point.x), "y": Double(point.y), "kind": kind.rawValue])
+    }
+
+    @MainActor
+    private static func sendMouseDrag(
+        from start: CGPoint,
+        to end: CGPoint,
+        settings: BackendSettings,
+        monitor: UserTakeoverMonitor
+    ) async throws {
+        try await AssistantShortcuts.shared.withTemporaryClickThroughIfCovering(start) {
+            try await AssistantShortcuts.shared.withTemporaryClickThroughIfCovering(end) {
+                try await moveMouseHumanLike(to: start, settings: settings, monitor: monitor)
+                try await Task.sleep(for: .milliseconds(Int.random(in: 35...60)))
+                if monitor.checkTakeover() { throw ExecutionInterruption.userTakeover }
+
+                let src = makeEventSource()
+                var lastPoint = start
+                var isDown = false
+                defer {
+                    monitor.isAgentMovingPointer = false
+                    if isDown,
+                       let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: lastPoint, mouseButton: .left) {
+                        postSynthetic(up)
+                    }
+                }
+
+                monitor.updateExpectedCursor(start)
+                if let down = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: start, mouseButton: .left) {
+                    down.setIntegerValueField(.mouseEventClickState, value: 1)
+                    postSynthetic(down)
+                    isDown = true
+                }
+                try await Task.sleep(for: .milliseconds(Int.random(in: 25...45)))
+
+                let dx = end.x - start.x
+                let dy = end.y - start.y
+                let distance = hypot(dx, dy)
+                let speedFactor: Double = {
+                    switch settings.pointerSpeed {
+                    case PointerSpeedOption.slow.rawValue: return 1.35
+                    case PointerSpeedOption.fast.rawValue: return 0.72
+                    default: return 1.0
+                    }
+                }()
+                let steps = min(60, max(30, Int((Double(distance) / 8.0) * speedFactor)))
+                let perpX = distance > 0.5 ? (-dy / distance) : 0
+                let perpY = distance > 0.5 ? (dx / distance) : 0
+                let curveMag = min(distance * CGFloat.random(in: 0.015...0.045), 14) * (Bool.random() ? 1 : -1)
+                let ctrl = CGPoint(
+                    x: (start.x + end.x) * 0.5 + perpX * curveMag,
+                    y: (start.y + end.y) * 0.5 + perpY * curveMag
+                )
+                let stepDelayMs = min(14, max(6, Int((380.0 * speedFactor) / Double(steps))))
+
+                monitor.isAgentMovingPointer = true
+                for i in 1...steps {
+                    try Task.checkCancellation()
+                    if monitor.checkTakeover() { throw ExecutionInterruption.userTakeover }
+                    let rawT = CGFloat(i) / CGFloat(steps)
+                    let t = rawT * rawT * (3 - 2 * rawT)
+                    let u = 1 - t
+                    let pt = i == steps ? end : CGPoint(
+                        x: u * u * start.x + 2 * u * t * ctrl.x + t * t * end.x,
+                        y: u * u * start.y + 2 * u * t * ctrl.y + t * t * end.y
+                    )
+                    let stepDX = Int64((pt.x - lastPoint.x).rounded())
+                    let stepDY = Int64((pt.y - lastPoint.y).rounded())
+                    lastPoint = pt
+                    monitor.updateExpectedCursor(pt)
+                    if let drag = CGEvent(mouseEventSource: src, mouseType: .leftMouseDragged, mouseCursorPosition: pt, mouseButton: .left) {
+                        drag.setIntegerValueField(.mouseEventDeltaX, value: stepDX)
+                        drag.setIntegerValueField(.mouseEventDeltaY, value: stepDY)
+                        postSynthetic(drag)
+                    }
+                    try await Task.sleep(for: .milliseconds(stepDelayMs))
+                }
+                monitor.isAgentMovingPointer = false
+                try await Task.sleep(for: .milliseconds(Int.random(in: 30...50)))
+                monitor.updateExpectedCursor(end)
+                if let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: end, mouseButton: .left) {
+                    up.setIntegerValueField(.mouseEventClickState, value: 1)
+                    postSynthetic(up)
+                    isDown = false
+                }
+            }
+        }
+        ExecutionTrace.current?.record("cg_mouse_drag", [
+            "from_x": Double(start.x), "from_y": Double(start.y),
+            "to_x": Double(end.x), "to_y": Double(end.y)
+        ])
     }
 
     /// Types text character-by-character with human-like cadence, punctuation micro-pauses,
@@ -754,15 +961,39 @@ enum ActionExecutor {
             try Task.checkCancellation()
             if monitor.checkTakeover() { throw ExecutionInterruption.userTakeover }
 
-            var utf16 = Array(String(ch).utf16)
-            if let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true) {
-                down.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
-                postSynthetic(down)
-            }
-            try await Task.sleep(for: .milliseconds(Int.random(in: 18...36)))
-            if let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) {
-                up.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
-                postSynthetic(up)
+            if ch == "\n" || ch == "\r" {
+                try await sendKeyCode(36, flags: [], monitor: monitor)
+            } else if ch == "\t" {
+                try await sendKeyCode(48, flags: [], monitor: monitor)
+            } else {
+                let utf16All = Array(String(ch).utf16)
+                var offset = 0
+                while offset < utf16All.count {
+                    let end = min(offset + 20, utf16All.count)
+                    var chunk = Array(utf16All[offset..<end])
+                    var isDown = false
+                    defer {
+                        if isDown, let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) {
+                            up.flags = []
+                            up.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
+                            postSynthetic(up)
+                        }
+                    }
+                    if let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true) {
+                        down.flags = []
+                        down.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
+                        postSynthetic(down)
+                        isDown = true
+                    }
+                    try await Task.sleep(for: .milliseconds(Int.random(in: 18...36)))
+                    if let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) {
+                        up.flags = []
+                        up.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
+                        postSynthetic(up)
+                        isDown = false
+                    }
+                    offset = end
+                }
             }
 
             if idx + 1 < chars.count {
@@ -789,15 +1020,23 @@ enum ActionExecutor {
 
     @MainActor
     private static func sendHotkey(_ combo: String, monitor: UserTakeoverMonitor) async throws {
-        let parts = combo.lowercased()
+        let normalized = combo.lowercased()
+            .replacingOccurrences(of: "⌘", with: "cmd+")
+            .replacingOccurrences(of: "⌥", with: "opt+")
+            .replacingOccurrences(of: "⌃", with: "ctrl+")
+            .replacingOccurrences(of: "⇧", with: "shift+")
+            .replacingOccurrences(of: "++", with: "+plus")
             .replacingOccurrences(of: "command", with: "cmd")
+            .replacingOccurrences(of: "meta", with: "cmd")
+            .replacingOccurrences(of: "super", with: "cmd")
             .replacingOccurrences(of: "option", with: "opt")
             .replacingOccurrences(of: "alt", with: "opt")
             .replacingOccurrences(of: "control", with: "ctrl")
+        let parts = normalized
             .split(separator: "+")
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
-        guard let last = parts.last, let code = virtualKeyCode(for: last) else {
+        guard parts.count >= 2, let last = parts.last, let code = virtualKeyCode(for: last) else {
             throw AgentError.invalidAction("无法识别快捷键：\(combo)")
         }
         var modifiers: [(code: CGKeyCode, flag: CGEventFlags)] = []
@@ -816,18 +1055,35 @@ enum ActionExecutor {
             case "ctrl":
                 flags.insert(.maskControl)
                 modifiers.append((59, .maskControl))
-            default: break
+            default:
+                throw AgentError.invalidAction("不支持的修饰键：\(mod)")
             }
         }
         try Task.checkCancellation()
         if monitor.checkTakeover() { throw ExecutionInterruption.userTakeover }
         let src = makeEventSource()
         var activeFlags: CGEventFlags = []
+        var pressedModifiers: [(code: CGKeyCode, flag: CGEventFlags)] = []
+        var mainKeyDown = false
+        defer {
+            if mainKeyDown, let up = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: false) {
+                up.flags = flags
+                postSynthetic(up)
+            }
+            for mod in pressedModifiers.reversed() {
+                activeFlags.remove(mod.flag)
+                if let modUp = CGEvent(keyboardEventSource: src, virtualKey: mod.code, keyDown: false) {
+                    modUp.flags = activeFlags
+                    postSynthetic(modUp)
+                }
+            }
+        }
         for mod in modifiers {
             activeFlags.insert(mod.flag)
             if let modDown = CGEvent(keyboardEventSource: src, virtualKey: mod.code, keyDown: true) {
                 modDown.flags = activeFlags
                 postSynthetic(modDown)
+                pressedModifiers.append(mod)
             }
         }
         if !modifiers.isEmpty {
@@ -836,15 +1092,17 @@ enum ActionExecutor {
         if let down = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: true) {
             down.flags = flags
             postSynthetic(down)
+            mainKeyDown = true
         }
         try await Task.sleep(for: .milliseconds(Int.random(in: 40...75)))
         if let up = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: false) {
             up.flags = flags
             postSynthetic(up)
+            mainKeyDown = false
         }
         if !modifiers.isEmpty {
             try await Task.sleep(for: .milliseconds(Int.random(in: 25...45)))
-            for mod in modifiers.reversed() {
+            while let mod = pressedModifiers.popLast() {
                 activeFlags.remove(mod.flag)
                 if let modUp = CGEvent(keyboardEventSource: src, virtualKey: mod.code, keyDown: false) {
                     modUp.flags = activeFlags
@@ -859,14 +1117,50 @@ enum ActionExecutor {
         try Task.checkCancellation()
         if monitor.checkTakeover() { throw ExecutionInterruption.userTakeover }
         let src = makeEventSource()
+        var isDown = false
+        defer {
+            if isDown, let up = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: false) {
+                up.flags = flags
+                postSynthetic(up)
+            }
+        }
         if let down = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: true) {
             down.flags = flags
             postSynthetic(down)
+            isDown = true
         }
         try await Task.sleep(for: .milliseconds(Int.random(in: 22...46)))
         if let up = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: false) {
             up.flags = flags
             postSynthetic(up)
+            isDown = false
+        }
+    }
+
+    @MainActor
+    private static func emitScrollTicks(
+        deltaY: Double,
+        src: CGEventSource?,
+        monitor: UserTakeoverMonitor
+    ) async throws {
+        let totalLines = Int32(max(-20, min(20, Int(deltaY.rounded()))))
+        let effective = totalLines == 0 ? -3 : totalLines
+        let direction: Int32 = effective >= 0 ? 1 : -1
+        let magnitude = abs(Int(effective))
+        let ticks = min(max(magnitude, 1), 6)
+        let basePerTick = magnitude / ticks
+        let remainder = magnitude % ticks
+        for i in 0..<ticks {
+            try Task.checkCancellation()
+            if monitor.checkTakeover() { throw ExecutionInterruption.userTakeover }
+            let stepLines = Int32(basePerTick + (i < remainder ? 1 : 0)) * direction
+            if stepLines != 0,
+               let scroll = CGEvent(scrollWheelEvent2Source: src, units: .line, wheelCount: 1, wheel1: stepLines, wheel2: 0, wheel3: 0) {
+                postSynthetic(scroll)
+            }
+            if i + 1 < ticks {
+                try await Task.sleep(for: .milliseconds(Int.random(in: 28...52)))
+            }
         }
     }
 
@@ -884,46 +1178,13 @@ enum ActionExecutor {
             try await AssistantShortcuts.shared.withTemporaryClickThroughIfCovering(point) {
                 try await moveMouseHumanLike(to: point, settings: settings, monitor: monitor)
                 try await Task.sleep(for: .milliseconds(Int.random(in: 15...30)))
-                let totalLines = Int32(max(-20, min(20, Int(deltaY.rounded()))))
-                let effective = totalLines == 0 ? -3 : totalLines
-                let direction: Int32 = effective >= 0 ? 1 : -1
-                let magnitude = abs(Int(effective))
-                let ticks = min(max(magnitude, 1), 6)
-                let basePerTick = magnitude / ticks
-                let remainder = magnitude % ticks
-                for i in 0..<ticks {
-                    try Task.checkCancellation()
-                    if monitor.checkTakeover() { throw ExecutionInterruption.userTakeover }
-                    let stepLines = Int32(basePerTick + (i < remainder ? 1 : 0)) * direction
-                    if stepLines != 0,
-                       let scroll = CGEvent(scrollWheelEvent2Source: src, units: .line, wheelCount: 1, wheel1: stepLines, wheel2: 0, wheel3: 0) {
-                        postSynthetic(scroll)
-                    }
-                    if i + 1 < ticks {
-                        try await Task.sleep(for: .milliseconds(Int.random(in: 28...52)))
-                    }
-                }
+                try await emitScrollTicks(deltaY: deltaY, src: src, monitor: monitor)
             }
             return
         }
-        let totalLines = Int32(max(-20, min(20, Int(deltaY.rounded()))))
-        let effective = totalLines == 0 ? -3 : totalLines
-        let direction: Int32 = effective >= 0 ? 1 : -1
-        let magnitude = abs(Int(effective))
-        let ticks = min(max(magnitude, 1), 6)
-        let basePerTick = magnitude / ticks
-        let remainder = magnitude % ticks
-        for i in 0..<ticks {
-            try Task.checkCancellation()
-            if monitor.checkTakeover() { throw ExecutionInterruption.userTakeover }
-            let stepLines = Int32(basePerTick + (i < remainder ? 1 : 0)) * direction
-            if stepLines != 0,
-               let scroll = CGEvent(scrollWheelEvent2Source: src, units: .line, wheelCount: 1, wheel1: stepLines, wheel2: 0, wheel3: 0) {
-                postSynthetic(scroll)
-            }
-            if i + 1 < ticks {
-                try await Task.sleep(for: .milliseconds(Int.random(in: 18...34)))
-            }
+        let cursor = CGEvent(source: nil)?.location ?? .zero
+        try await AssistantShortcuts.shared.withTemporaryClickThroughIfCovering(cursor) {
+            try await emitScrollTicks(deltaY: deltaY, src: src, monitor: monitor)
         }
     }
 
@@ -932,11 +1193,14 @@ enum ActionExecutor {
         let map: [String: CGKeyCode] = [
             "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9,
             "b": 11, "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17,
-            "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23, "=": 24, "9": 25, "7": 26,
+            "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23, "=": 24, "plus": 24, "9": 25, "7": 26,
             "-": 27, "8": 28, "0": 29, "]": 30, "o": 31, "u": 32, "[": 33, "i": 34, "p": 35,
             "return": 36, "enter": 36, "l": 37, "j": 38, "'": 39, "k": 40, ";": 41, "\\": 42,
             ",": 43, "/": 44, "n": 45, "m": 46, ".": 47, "tab": 48, "space": 49, "`": 50,
             "delete": 51, "backspace": 51, "escape": 53, "esc": 53,
+            "f5": 96, "f6": 97, "f7": 98, "f3": 99, "f8": 100, "f9": 101, "f11": 103,
+            "f10": 109, "f12": 111, "home": 115, "pageup": 116, "forwarddelete": 117,
+            "f4": 118, "end": 119, "f2": 120, "pagedown": 121, "f1": 122,
             "left": 123, "right": 124, "down": 125, "up": 126
         ]
         return map[key]

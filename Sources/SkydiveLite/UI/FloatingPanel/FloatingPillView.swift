@@ -68,6 +68,7 @@ struct SkydiveOrbView: View {
 
     var state: VisualState
     var size: CGFloat = 30
+    var paused: Bool = false
 
     private var palette: (core: Color, mid: Color, accent: Color, edge: Color, glow: Color) {
         switch state {
@@ -123,7 +124,8 @@ struct SkydiveOrbView: View {
     }
 
     var body: some View {
-        TimelineView(.animation) { timeline in
+        let interval: TimeInterval = (state == .listening || state == .active) ? (1.0 / 120.0) : (1.0 / 30.0)
+        TimelineView(.animation(minimumInterval: interval, paused: paused)) { timeline in
             let t = timeline.date.timeIntervalSinceReferenceDate
             let colors = palette
             let isListening = (state == .listening)
@@ -281,6 +283,10 @@ private struct LiveVoiceCircleButton: View {
             ZStack {
                 Circle()
                     .fill(circleFill)
+                    .overlay(
+                        Circle()
+                            .stroke(isDark ? Color.clear : Color.black.opacity(0.12), lineWidth: 0.75)
+                    )
                     .frame(width: 28, height: 28)
 
                 if isRecording {
@@ -324,6 +330,7 @@ private struct LiveVoiceCircleButton: View {
 /// optically matches the adjacent filled microphone glyph.
 private struct SendArrowCircleButton: View {
     var enabled: Bool
+    var isDark: Bool = true
     var accessibilityLabel: String
     var action: () -> Void
     @State private var hovered = false
@@ -333,6 +340,10 @@ private struct SendArrowCircleButton: View {
             ZStack {
                 Circle()
                     .fill(enabled ? (hovered ? Color.white : Color.white.opacity(0.92)) : Color.white.opacity(0.78))
+                    .overlay(
+                        Circle()
+                            .stroke(isDark ? Color.clear : Color.black.opacity(0.12), lineWidth: 0.75)
+                    )
                     .frame(width: 28, height: 28)
 
                 Canvas { ctx, sz in
@@ -397,11 +408,10 @@ private struct PillIconButton: View {
 
 struct AssistantInputPanel: View {
     @Bindable var agent: AgentModel
+    var isVisible: Bool = true
     var close: () -> Void
-    var onContentSizeChange: ((CGSize) -> Void)? = nil
     @AppStorage("appLanguage") private var appLanguage = "zh-CN"
     @AppStorage("appearanceMode") private var appearanceMode = "dark"
-    @AppStorage("highRiskCountdownSeconds") private var highRiskCountdownSeconds = 3
     @Environment(\.colorScheme) private var colorScheme
     @FocusState private var inputFocused: Bool
 
@@ -443,7 +453,7 @@ struct AssistantInputPanel: View {
     var body: some View {
         ZStack {
             HStack(alignment: .center, spacing: 10) {
-                SkydiveOrbView(state: orbState, size: 30)
+                SkydiveOrbView(state: orbState, size: 30, paused: !isVisible)
                     .padding(.leading, 2)
 
                 centerContent
@@ -579,6 +589,7 @@ struct AssistantInputPanel: View {
             } else {
                 SendArrowCircleButton(
                     enabled: hasText,
+                    isDark: isDark,
                     accessibilityLabel: t("运行", "Run")
                 ) {
                     inputFocused = false

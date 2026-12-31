@@ -10,8 +10,13 @@ import SwiftUI
 @main
 struct SkydiveLiteApp: App {
     @State private var agent = AgentModel()
+    @AppStorage("appLanguage") private var appLanguage = "zh-CN"
+
+    private var isEnglish: Bool { appLanguage == "en-US" }
+    private func t(_ zh: String, _ en: String) -> String { isEnglish ? en : zh }
+
     var body: some Scene {
-        WindowGroup("设置", id: "settings") {
+        WindowGroup(t("设置", "Settings"), id: "settings") {
             MainView(agent: agent)
                 .onAppear { AssistantShortcuts.shared.start(agent: agent) }
                 .background(WindowSizeEnforcer(fixedSize: NSSize(width: 760, height: 520)))
@@ -20,14 +25,7 @@ struct SkydiveLiteApp: App {
             .windowResizability(.contentSize)
             .windowStyle(.hiddenTitleBar)
             .commands {
-                CommandGroup(replacing: .appSettings) {
-                    Button("打开助手") { AssistantShortcuts.shared.show() }
-                    Button("打开设置") {
-                        NSApp.activate(ignoringOtherApps: true)
-                        NSApp.windows.first?.makeKeyAndOrderFront(nil)
-                    }
-                    .keyboardShortcut(",", modifiers: .command)
-                }
+                SettingsCommandGroup(isEnglish: isEnglish)
             }
         MenuBarExtra("OpenDive", systemImage: "sparkles") {
             MenuBarMenu()
@@ -35,15 +33,38 @@ struct SkydiveLiteApp: App {
     }
 }
 
+private struct SettingsCommandGroup: Commands {
+    @Environment(\.openWindow) private var openWindow
+    var isEnglish: Bool
+
+    var body: some Commands {
+        CommandGroup(replacing: .appSettings) {
+            Button(isEnglish ? "Open Assistant" : "打开助手") {
+                AssistantShortcuts.shared.show()
+            }
+            Button(isEnglish ? "Open Settings" : "打开设置") {
+                NSApp.activate(ignoringOtherApps: true)
+                openWindow(id: "settings")
+            }
+            .keyboardShortcut(",", modifiers: .command)
+        }
+    }
+}
+
 struct MenuBarMenu: View {
     @Environment(\.openWindow) private var openWindow
+    @AppStorage("appLanguage") private var appLanguage = "zh-CN"
+    private var isEnglish: Bool { appLanguage == "en-US" }
+
     var body: some View {
-        Button("打开设置…") {
+        Button(isEnglish ? "Open Settings…" : "打开设置…") {
             NSApp.activate(ignoringOtherApps: true)
             openWindow(id: "settings")
         }
         Divider()
-        Button("退出 OpenDive") { NSApp.terminate(nil) }
+        Button(isEnglish ? "Quit OpenDive" : "退出 OpenDive") {
+            NSApp.terminate(nil)
+        }
     }
 }
 
@@ -87,4 +108,3 @@ private final class FixedWindowSizeView: NSView {
         }
     }
 }
-

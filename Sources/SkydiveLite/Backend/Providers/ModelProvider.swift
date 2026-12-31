@@ -15,6 +15,7 @@ enum ActionKind: String, Codable, Sendable, CaseIterable {
     case key
     case hotkey
     case scroll
+    case drag
     case wait
 
     init(from decoder: Decoder) throws {
@@ -34,6 +35,7 @@ enum ActionKind: String, Codable, Sendable, CaseIterable {
         case "key", "press_key", "key_press": self = .key
         case "hotkey", "shortcut", "combo": self = .hotkey
         case "scroll", "wheel": self = .scroll
+        case "drag", "mouse_drag", "draw", "stroke": self = .drag
         case "wait", "sleep", "delay": self = .wait
         default:
             throw DecodingError.dataCorruptedError(
@@ -55,6 +57,7 @@ enum ActionKind: String, Codable, Sendable, CaseIterable {
         case .key: isEnglish ? "Key" : "按键"
         case .hotkey: isEnglish ? "Shortcut" : "快捷键"
         case .scroll: isEnglish ? "Scroll" : "滚动"
+        case .drag: isEnglish ? "Drag" : "拖拽"
         case .wait: isEnglish ? "Wait" : "等待"
         }
     }
@@ -69,13 +72,22 @@ struct PlannedAction: Decodable, Identifiable, Equatable, Sendable {
     var value: String?
     var x: Double?
     var y: Double?
+    var fromX: Double?
+    var fromY: Double?
+    var toX: Double?
+    var toY: Double?
     var deltaY: Double?
     var seconds: Double?
     var riskHint: String?
+    var expectTarget: String?
+    var expectRole: String?
 
     enum CodingKeys: String, CodingKey {
         case elementID = "element_id"
         case type, target, value, x, y, deltaY = "delta_y", seconds, riskHint = "risk"
+        case fromX = "from_x", fromY = "from_y", toX = "to_x", toY = "to_y"
+        case expectTarget = "expect_target"
+        case expectRole = "expect_role"
     }
 
     init(
@@ -86,9 +98,15 @@ struct PlannedAction: Decodable, Identifiable, Equatable, Sendable {
         value: String? = nil,
         x: Double? = nil,
         y: Double? = nil,
+        fromX: Double? = nil,
+        fromY: Double? = nil,
+        toX: Double? = nil,
+        toY: Double? = nil,
         deltaY: Double? = nil,
         seconds: Double? = nil,
-        riskHint: String? = nil
+        riskHint: String? = nil,
+        expectTarget: String? = nil,
+        expectRole: String? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -98,9 +116,15 @@ struct PlannedAction: Decodable, Identifiable, Equatable, Sendable {
         self.value = value
         self.x = x
         self.y = y
+        self.fromX = fromX
+        self.fromY = fromY
+        self.toX = toX
+        self.toY = toY
         self.deltaY = deltaY
         self.seconds = seconds
         self.riskHint = riskHint
+        self.expectTarget = expectTarget
+        self.expectRole = expectRole
     }
 
     init(from decoder: Decoder) throws {
@@ -108,14 +132,26 @@ struct PlannedAction: Decodable, Identifiable, Equatable, Sendable {
         let parsedKind = try c.decode(ActionKind.self, forKey: .type)
         self.kind = parsedKind
         self.type = parsedKind.rawValue
-        self.elementID = try c.decodeIfPresent(String.self, forKey: .elementID)
+        if let str = try? c.decodeIfPresent(String.self, forKey: .elementID) {
+            self.elementID = str
+        } else if let intID = try? c.decodeIfPresent(Int.self, forKey: .elementID) {
+            self.elementID = String(intID)
+        } else {
+            self.elementID = nil
+        }
         self.target = try c.decodeIfPresent(String.self, forKey: .target)
         self.value = try c.decodeIfPresent(String.self, forKey: .value)
         self.x = try c.decodeIfPresent(Double.self, forKey: .x)
         self.y = try c.decodeIfPresent(Double.self, forKey: .y)
+        self.fromX = try c.decodeIfPresent(Double.self, forKey: .fromX)
+        self.fromY = try c.decodeIfPresent(Double.self, forKey: .fromY)
+        self.toX = try c.decodeIfPresent(Double.self, forKey: .toX)
+        self.toY = try c.decodeIfPresent(Double.self, forKey: .toY)
         self.deltaY = try c.decodeIfPresent(Double.self, forKey: .deltaY)
         self.seconds = try c.decodeIfPresent(Double.self, forKey: .seconds)
         self.riskHint = try c.decodeIfPresent(String.self, forKey: .riskHint)
+        self.expectTarget = try c.decodeIfPresent(String.self, forKey: .expectTarget)
+        self.expectRole = try c.decodeIfPresent(String.self, forKey: .expectRole)
     }
 
     func briefDescription(isEnglish: Bool) -> String {
@@ -123,6 +159,9 @@ struct PlannedAction: Decodable, Identifiable, Equatable, Sendable {
         if let target, !target.isEmpty { return "\(verb) 「\(target)」" }
         if let value, !value.isEmpty { return "\(verb) 「\(value)」" }
         if let seconds, kind == .wait { return String(format: "%@ %.1fs", verb, seconds) }
+        if kind == .drag, let fromX, let fromY, let toX, let toY {
+            return String(format: "%@ (%.2f, %.2f)→(%.2f, %.2f)", verb, fromX, fromY, toX, toY)
+        }
         if let x, let y { return String(format: "%@ (%.2f, %.2f)", verb, x, y) }
         return verb
     }
@@ -228,6 +267,9 @@ struct PlannedAction: Decodable, Identifiable, Equatable, Sendable {
                 ? (isEnglish ? "Scrolling down" : "正在向下滚动")
                 : (isEnglish ? "Scrolling up" : "正在向上滚动")
 
+        case .drag:
+            return isEnglish ? "Dragging" : "正在拖动绘制"
+
         case .wait:
             return nil
         }
@@ -242,6 +284,40 @@ struct Plan: Decodable, Equatable, Sendable {
 
     var isTaskComplete: Bool {
         done ?? true
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case summary, actions, reply, done, result
+    }
+
+    private struct NestedResult: Decodable {
+        let done: Bool?
+        let summary: String?
+        let reply: String?
+    }
+
+    init(summary: String, actions: [PlannedAction], reply: String? = nil, done: Bool? = nil) {
+        self.summary = summary
+        self.actions = actions
+        self.reply = reply
+        self.done = done
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.actions = try c.decodeIfPresent([PlannedAction].self, forKey: .actions) ?? []
+        if let nested = try c.decodeIfPresent(NestedResult.self, forKey: .result) {
+            let topSummary = try c.decodeIfPresent(String.self, forKey: .summary)
+            let topReply = try c.decodeIfPresent(String.self, forKey: .reply)
+            let topDone = try c.decodeIfPresent(Bool.self, forKey: .done)
+            self.summary = nested.summary ?? topSummary ?? ""
+            self.reply = nested.reply ?? topReply
+            self.done = nested.done ?? topDone
+        } else {
+            self.summary = try c.decode(String.self, forKey: .summary)
+            self.reply = try c.decodeIfPresent(String.self, forKey: .reply)
+            self.done = try c.decodeIfPresent(Bool.self, forKey: .done)
+        }
     }
 }
 
@@ -276,6 +352,7 @@ struct PlanDocumentDecoder {
     private var quoted = false
     private var escaped = false
     private var skippingFenceLine = false
+    private static let sharedDecoder = JSONDecoder()
     private let header = Array(#"{"actions":["#.utf8)
     private(set) var actionCount = 0
 
@@ -317,7 +394,7 @@ struct PlanDocumentDecoder {
                     continue
                 }
                 guard byte == 123 else { throw invalid("动作数组中必须是动作对象") }
-                guard actionCount < 6 else { throw invalid("每轮最多六个动作") }
+                guard actionCount < 8 else { throw invalid("每轮最多八个动作") }
                 object = [byte]
                 stack = [125]
                 state = .object
@@ -341,7 +418,7 @@ struct PlanDocumentDecoder {
             case .separator:
                 if whitespace { continue }
                 guard byte == 44 || byte == 93 else { throw invalid("动作后缺少数组分隔符") }
-                let action = try JSONDecoder().decode(PlannedAction.self, from: Data(object))
+                let action = try Self.sharedDecoder.decode(PlannedAction.self, from: Data(object))
                 actionCount += 1
                 if byte == 93 { arrayDepth -= 1 }
                 state = byte == 44 ? .nextAction : (arrayDepth == 0 ? .result : .groupSeparator)
@@ -371,7 +448,7 @@ struct PlanDocumentDecoder {
         var body = Array(value.dropFirst())
         while let last = body.last, (Self.isWhitespace(last) || last == 96) { body.removeLast() }
         guard body.popLast() == 125 else { throw invalid("文档未完整结束") }
-        let result = try JSONDecoder().decode(Result.self, from: Data(body))
+        let result = try Self.sharedDecoder.decode(Result.self, from: Data(body))
         return Plan(summary: result.summary, actions: [], reply: result.reply, done: result.done)
     }
 
@@ -423,6 +500,8 @@ protocol ModelProvider: Sendable {
         accessibilityTree: String,
         screenshotJPEG: Data,
         previousSteps: [String],
+        recentMemory: [String],
+        longTermMemory: [String],
         onPartialFeedback: @escaping @Sendable (String) -> Void
     ) async throws -> Plan
 }
@@ -434,6 +513,49 @@ extension ModelProvider {
         accessibilityTree: String,
         screenshotJPEG: Data,
         previousSteps: [String],
+        onPartialFeedback: @escaping @Sendable (String) -> Void
+    ) async throws -> Plan {
+        try await planStreaming(
+            config: config,
+            task: task,
+            accessibilityTree: accessibilityTree,
+            screenshotJPEG: screenshotJPEG,
+            previousSteps: previousSteps,
+            recentMemory: [],
+            longTermMemory: [],
+            onPartialFeedback: onPartialFeedback
+        )
+    }
+
+    func planStreaming(
+        config: ProviderConfig,
+        task: String,
+        accessibilityTree: String,
+        screenshotJPEG: Data,
+        previousSteps: [String],
+        recentMemory: [String],
+        onPartialFeedback: @escaping @Sendable (String) -> Void
+    ) async throws -> Plan {
+        try await planStreaming(
+            config: config,
+            task: task,
+            accessibilityTree: accessibilityTree,
+            screenshotJPEG: screenshotJPEG,
+            previousSteps: previousSteps,
+            recentMemory: recentMemory,
+            longTermMemory: [],
+            onPartialFeedback: onPartialFeedback
+        )
+    }
+
+    func planStreaming(
+        config: ProviderConfig,
+        task: String,
+        accessibilityTree: String,
+        screenshotJPEG: Data,
+        previousSteps: [String],
+        recentMemory: [String],
+        longTermMemory: [String],
         onPartialFeedback: @escaping @Sendable (String) -> Void
     ) async throws -> Plan {
         try await plan(
@@ -714,21 +836,27 @@ struct OpenAICompatibleProvider: ModelProvider {
         accessibilityTree: String,
         screenshotJPEG: Data,
         previousSteps: [String],
+        recentMemory: [String] = [],
+        longTermMemory: [String] = [],
         onPartialFeedback: @escaping @Sendable (String) -> Void
     ) async throws -> Plan {
         try await requestPlan(config: config, task: task, accessibilityTree: accessibilityTree,
                               screenshotJPEG: screenshotJPEG, previousSteps: previousSteps,
+                              recentMemory: recentMemory, longTermMemory: longTermMemory,
                               onPartialFeedback: onPartialFeedback, onAction: nil)
     }
 
     func streamActions(config: ProviderConfig, task: String, accessibilityTree: String,
-                       screenshotJPEG: Data, previousSteps: [String], trace: ExecutionTrace? = nil) -> LivePlan {
+                       screenshotJPEG: Data, previousSteps: [String],
+                       recentMemory: [String] = [], longTermMemory: [String] = [],
+                       trace: ExecutionTrace? = nil) -> LivePlan {
         let (events, continuation) = PlanEventStream.makeStream(bufferingPolicy: .bufferingOldest(9))
         let producer = Task {
             do {
                 let end = try await ExecutionTrace.$current.withValue(trace) {
                     try await requestPlan(config: config, task: task, accessibilityTree: accessibilityTree,
                     screenshotJPEG: screenshotJPEG, previousSteps: previousSteps,
+                    recentMemory: recentMemory, longTermMemory: longTermMemory,
                     onPartialFeedback: { _ in }, onAction: { event in
                         guard case .enqueued = continuation.yield(event) else { throw CancellationError() }
                     })
@@ -748,9 +876,98 @@ struct OpenAICompatibleProvider: ModelProvider {
         return LivePlan(events: events, cancel: { producer.cancel(); continuation.finish() })
     }
 
+    /// Lightweight text-only JSON helper used by background long-term memory reflection.
+    static func completeTextJSON(
+        config: ProviderConfig,
+        systemPrompt: String,
+        userPrompt: String
+    ) async throws -> String {
+        let base = config.endpoint
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !base.isEmpty,
+              let baseURL = URL(string: base),
+              let scheme = baseURL.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = baseURL.host, !host.isEmpty else {
+            throw ProviderError.invalidEndpoint
+        }
+        let key = config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let preset = ModelProviderPreset.find(config.providerID)
+        if preset.requiresKey && key.isEmpty {
+            throw ProviderError.missingAPIKey
+        }
+
+        if config.providerID == "anthropic" {
+            guard let url = URL(string: "\(base)/messages") else { throw ProviderError.invalidEndpoint }
+            let body: [String: Any] = [
+                "model": config.model,
+                "max_tokens": 350,
+                "temperature": 0.1,
+                "system": systemPrompt,
+                "messages": [["role": "user", "content": userPrompt]]
+            ]
+            var request = URLRequest(url: url, timeoutInterval: 20)
+            request.httpMethod = "POST"
+            request.setValue(key, forHTTPHeaderField: "x-api-key")
+            request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            let (data, http) = try await Self.dataWithRetry(for: request, config: config, maxRetries: 1)
+            guard (200...299).contains(http.statusCode) else {
+                if http.statusCode == 401 || http.statusCode == 403 { throw ProviderError.unauthorized }
+                throw ProviderError.httpStatus(http.statusCode, Self.extractErrorMessage(from: data))
+            }
+            struct Block: Decodable { let type: String; let text: String? }
+            struct Response: Decodable { let content: [Block] }
+            let decoded = try JSONDecoder().decode(Response.self, from: data)
+            let text = decoded.content.filter { $0.type == "text" }.compactMap(\.text).joined()
+            guard !text.isEmpty else { throw ProviderError.invalidResponse("Empty reflection response") }
+            return text
+        }
+
+        guard let url = URL(string: "\(base)/chat/completions") else { throw ProviderError.invalidEndpoint }
+        let modelName = config.model.lowercased()
+        let isLocalThinking = Self.isLocalThinkingModel(modelName, endpoint: base)
+        var body: [String: Any] = [
+            "model": config.model,
+            "messages": [
+                ["role": "system", "content": systemPrompt],
+                ["role": "user", "content": userPrompt]
+            ]
+        ]
+        if isLocalThinking {
+            body["reasoning_effort"] = "none"
+            body["max_tokens"] = 350
+        } else if modelName.hasPrefix("o1") || modelName.hasPrefix("o3") || modelName.hasPrefix("o4") || modelName.hasPrefix("gpt-5") || modelName.hasPrefix("gpt-6") {
+            body["max_completion_tokens"] = 450
+            body["reasoning_effort"] = "low"
+        } else {
+            body["temperature"] = 0.1
+            body["max_tokens"] = 350
+        }
+        var request = URLRequest(url: url, timeoutInterval: 20)
+        request.httpMethod = "POST"
+        if !key.isEmpty {
+            request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        }
+        if config.providerID == "openrouter" {
+            request.setValue("OpenDive", forHTTPHeaderField: "X-Title")
+        }
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let (data, http) = try await Self.dataWithRetry(for: request, config: config, maxRetries: 1)
+        guard (200...299).contains(http.statusCode) else {
+            if http.statusCode == 401 || http.statusCode == 403 { throw ProviderError.unauthorized }
+            throw ProviderError.httpStatus(http.statusCode, Self.extractErrorMessage(from: data))
+        }
+        return try OpenAICompatibleProvider.shared.extractAssistantContent(from: data)
+    }
+
     private func requestPlan(
         config: ProviderConfig, task: String, accessibilityTree: String, screenshotJPEG: Data,
-        previousSteps: [String], onPartialFeedback: @escaping @Sendable (String) -> Void,
+        previousSteps: [String], recentMemory: [String] = [], longTermMemory: [String] = [],
+        onPartialFeedback: @escaping @Sendable (String) -> Void,
         onAction: ((PlanStreamEvent) throws -> Void)?
     ) async throws -> Plan {
         let base = try normalizedBaseURL(config.endpoint)
@@ -770,7 +987,14 @@ struct OpenAICompatibleProvider: ModelProvider {
             }
         }()
 
-        let userText = Self.buildUserPrompt(task: task, accessibilityTree: accessibilityTree, previousSteps: previousSteps)
+        let userText = Self.buildUserPrompt(
+            task: task,
+            accessibilityTree: accessibilityTree,
+            previousSteps: previousSteps,
+            recentMemory: recentMemory,
+            longTermMemory: longTermMemory,
+            useNestedResultSchema: onAction != nil
+        )
 
         let compatibilityKey = "\(base)|\(config.model)"
         let disabledOptions = Self.compatibility.options(for: compatibilityKey)
@@ -807,7 +1031,7 @@ struct OpenAICompatibleProvider: ModelProvider {
         if isLocalThinking && !disabledOptions.contains("frequency_penalty") {
             body["frequency_penalty"] = 0.2
         }
-        let maxTokens = isOpenAIReasoning ? 1200 : (isLocalThinking ? 600 : 800)
+        let maxTokens = isOpenAIReasoning ? 1200 : (isLocalThinking ? 750 : 950)
         if isOpenAIReasoning && !disabledOptions.contains("max_completion_tokens") {
             body["max_completion_tokens"] = maxTokens
         } else {
@@ -879,7 +1103,7 @@ struct OpenAICompatibleProvider: ModelProvider {
             do {
                 for try await byte in bytes {
                     errorBody.append(byte)
-                    if errorBody.count >= 1024 { break }
+                    if errorBody.count >= 4096 { break }
                 }
             } catch is CancellationError {
                 throw CancellationError()
@@ -895,7 +1119,11 @@ struct OpenAICompatibleProvider: ModelProvider {
                 if lower.contains("temperature") { rejected.insert("temperature") }
                 if lower.contains("frequency_penalty") { rejected.insert("frequency_penalty") }
                 if lower.contains("max_completion_tokens") { rejected.insert("max_completion_tokens") }
-                if lower.contains("response_format") || lower.contains("json_schema") || lower.contains("structured output") {
+                if lower.contains("response_format")
+                    || lower.contains("json_schema")
+                    || lower.contains("structured output")
+                    || lower.contains("additionalproperties")
+                    || lower.contains("anyof") {
                     rejected.insert("response_format")
                 }
                 rejected = rejected.filter { body[$0] != nil && !disabledOptions.contains($0) }
@@ -903,6 +1131,7 @@ struct OpenAICompatibleProvider: ModelProvider {
                     Self.compatibility.disable(rejected, for: compatibilityKey)
                     return try await requestPlan(config: config, task: task, accessibilityTree: accessibilityTree,
                         screenshotJPEG: screenshotJPEG, previousSteps: previousSteps,
+                        recentMemory: recentMemory, longTermMemory: longTermMemory,
                         onPartialFeedback: onPartialFeedback, onAction: onAction)
                 }
             }
@@ -953,6 +1182,8 @@ struct OpenAICompatibleProvider: ModelProvider {
                               json["error"] != nil {
                         throw ProviderError.httpStatus(http.statusCode, Self.extractErrorMessage(from: data))
                     }
+                } else if trimmed.hasPrefix(":") || trimmed.hasPrefix("event:") || trimmed.hasPrefix("id:") || trimmed.hasPrefix("retry:") {
+                    continue
                 } else {
                     rawFallback += trimmed
                     guard rawFallback.utf8.count <= 262_144 else {
@@ -969,7 +1200,12 @@ struct OpenAICompatibleProvider: ModelProvider {
         }
 
         if !sawSSE && !rawFallback.isEmpty {
-            let content = (try? extractAssistantContent(from: Data(rawFallback.utf8))) ?? rawFallback
+            let fallbackData = Data(rawFallback.utf8)
+            if let json = try? JSONSerialization.jsonObject(with: fallbackData) as? [String: Any],
+               json["error"] != nil {
+                throw ProviderError.httpStatus(http.statusCode, Self.extractErrorMessage(from: fallbackData))
+            }
+            let content = (try? extractAssistantContent(from: fallbackData)) ?? rawFallback
             if let onAction {
                 // A buffered response can be checked end to end before any action is released.
                 let cleaned = Self.extractJSONObject(from: content)
@@ -1084,18 +1320,38 @@ struct OpenAICompatibleProvider: ModelProvider {
         return markers.contains(where: { lowercasedModelName.contains($0) })
     }
 
-    fileprivate static func buildUserPrompt(task: String, accessibilityTree: String, previousSteps: [String]) -> String {
+    fileprivate static func buildUserPrompt(
+        task: String,
+        accessibilityTree: String,
+        previousSteps: [String],
+        recentMemory: [String] = [],
+        longTermMemory: [String] = [],
+        useNestedResultSchema: Bool = false
+    ) -> String {
+        let longTermSection = longTermMemory.isEmpty
+            ? ""
+            : "Long-term memory (user preferences & learned execution lessons — follow these proactively):\n"
+                + longTermMemory.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "\n")
+                + "\n\n"
+        let memorySection = recentMemory.isEmpty
+            ? ""
+            : "Short-term memory (recent & related tasks in this session):\n"
+                + recentMemory.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "\n")
+                + "\n\n"
         let historySection = previousSteps.isEmpty
             ? ""
             : "\n\nCompleted steps & feedback so far (DO NOT repeat completed or rejected steps):\n"
                 + previousSteps.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "\n")
+        let doneExample = useNestedResultSchema
+            ? #"{"actions":[],"result":{"done":true,"summary":"...","reply":null}}"#
+            : #"{"reply":null,"summary":"...","done":true,"actions":[]}"#
         return """
-        User task: \(task)
+        \(longTermSection)\(memorySection)User task: \(task)
 
         Current screen UI controls & Dock (with normalized @(x,y)):
         \(accessibilityTree)\(historySection)
 
-        Next step: Advance the remaining unfinished part of "\(task)" on the current screen (skip any step already completed above, and never call open_app for the current Frontmost app). Once the requested actions are visibly done (for example, the message has been sent or the app started thinking/responding after clicking Send), immediately return {"actions":[],"result":{"done":true,"summary":"...","reply":null}}. Do NOT wait for an app reply or redo earlier steps like clicking New Chat.
+        Next step: Complete ALL remaining unfinished parts of "\(task)" (skip steps already completed above, and never call open_app for the current Frontmost app). Do NOT stop early after only opening an app or finishing half the task. Return \(doneExample) only when every requested action is visibly complete, when answering a follow-up question in reply, or when the task genuinely cannot be completed (explain clearly and honestly in reply).
         """
     }
 
@@ -1111,15 +1367,21 @@ struct OpenAICompatibleProvider: ModelProvider {
         let risk: [String: Any] = ["type": ["string", "null"], "enum": ["low", "medium", "high", NSNull()]]
         let variants: [[String: Any]] = [
             object(["type": ["type": "string", "enum": ["press_element", "focus_element"]],
-                    "element_id": text, "target": nullableText, "risk": risk]),
+                    "element_id": nullableText, "target": nullableText, "risk": risk,
+                    "expect_target": nullableText, "expect_role": nullableText]),
             object(["type": ["type": "string", "enum": ["type"]],
-                    "element_id": nullableText, "target": nullableText, "value": text, "risk": risk]),
+                    "element_id": nullableText, "target": nullableText, "value": text, "risk": risk,
+                    "expect_target": nullableText, "expect_role": nullableText]),
             object(["type": ["type": "string", "enum": ["click", "double_click", "right_click"]],
-                    "target": nullableText, "x": number, "y": number, "risk": risk]),
+                    "target": nullableText, "x": number, "y": number, "risk": risk,
+                    "expect_target": nullableText, "expect_role": nullableText]),
             object(["type": ["type": "string", "enum": ["open_app", "key", "hotkey"]],
                     "value": text, "risk": risk]),
             object(["type": ["type": "string", "enum": ["scroll"]],
                     "element_id": nullableText, "target": nullableText, "delta_y": number, "risk": risk]),
+            object(["type": ["type": "string", "enum": ["drag"]],
+                    "target": nullableText, "from_x": number, "from_y": number,
+                    "to_x": number, "to_y": number, "risk": risk]),
             object(["type": ["type": "string", "enum": ["wait"]], "seconds": number, "risk": risk])
         ]
         return ["type": "json_schema", "json_schema": ["name": "skydive_actions", "strict": true,
@@ -1136,12 +1398,17 @@ Each turn you receive the user's task, execution history, current accessibility 
 
 Decision steps each turn:
 1. Check the screenshot and `[id=...]` list to see what is ALREADY open and completed.
-2. Pick the ONE immediate UI step needed next to advance the user's task.
-3. Output at most ONE screen-changing action per turn so the next screenshot can verify the result.
-4. Once every requested step has been performed (e.g., clicking "Send" / pressing Return to submit a message and observing that the message was sent or the app began thinking/responding), immediately return `{"actions":[],"result":{"done":true,"summary":"...","reply":null}}`.
-5. Do NOT emit `wait` to watch an app finish generating a reply unless the user explicitly asked to wait for or read the reply.
-6. NEVER restart or redo already-satisfied prerequisites (such as clicking "New Chat" again after the message has already been sent).
-7. Set `done=true` when answering a pure question in `reply` with `actions=[]`. Never set `done=false` with an empty `actions` list while work remains.
+2. Ground Action 1 in THIS turn's screenshot / `[id=...]` list to advance the user's task.
+3. Predictive Speculative Chaining (World-Model Lookahead): When confident about immediate low-risk follow-up UI controls that will appear after a transition (for example: clicking "New Chat" → choosing an option → typing in the composer → pressing Return), you MAY emit up to 4 actions in `actions` as a speculative chain.
+   - For any speculative action AFTER a screen-changing step: set `"element_id": null` (never invent or guess an ID) and provide `"expect_target"` with the predicted visible label/placeholder plus optional `"expect_role"` (`"AXButton"`, `"AXTextArea"`, `"AXTextField"`, `"AXMenuItem"`, etc.).
+   - The runtime verifies each predicted control against live macOS Accessibility before executing; if a control does not appear as predicted, execution stops cleanly and re-observes with a fresh screenshot.
+   - NEVER chain speculative actions past irreversible or high-risk actions (deleting, sending payment, terminal execution, uncertain form submissions). When unsure of the next UI, emit only 1 action with `done=false`.
+4. Complete ALL requested parts of the user's task before returning `{"actions":[],"result":{"done":true,"summary":"...","reply":null}}`. Never stop early after only opening an app or completing half the steps. If the user explicitly asks to wait for a response and then do a follow-up step, emit `wait` and continue once the response appears.
+5. Apply `Long-term memory` proactively (follow saved user preferences, avoid known pitfalls or unavailable apps) and use `Short-term memory` to understand recent follow-up questions/references (`"why didn't you..."`, `"continue"`, `"try another"`): answer directly in `reply` with `actions=[]` when the user is asking about what just happened, and NEVER blindly re-open an app already known to be unavailable/region-locked unless explicitly requested.
+6. If a task genuinely cannot be completed after considering viable alternatives, set `done=true` with a clear, honest explanation in `reply` (never claim it succeeded).
+7. Do NOT emit `wait` to watch an app finish generating a reply unless the user explicitly asked to wait for or read the reply.
+8. NEVER restart or redo already-satisfied prerequisites (such as clicking "New Chat" again after the message has already been sent).
+9. Set `done=true` when answering a pure question in `reply` with `actions=[]`. Never set `done=false` with an empty `actions` list while work remains.
 
 Action priority & field rules:
 Operate like a human using the mouse and keyboard: prefer visibly clicking on-screen buttons, tabs, menus, and controls (`press_element` or `click`) rather than firing silent keyboard shortcuts whenever a visible UI control exists for that action (for example, click the visible "New Chat", "Send", or sidebar button directly). Use `hotkey` only for standard keyboard editing/navigation (`cmd+a`, `cmd+c`, `cmd+v`, `cmd+l`, `cmd+s`, `cmd+f`) or when no visible button exists.
@@ -1152,6 +1419,7 @@ Operate like a human using the mouse and keyboard: prefer visibly clicking on-sc
 5. `hotkey`: Modifier shortcut in `value` joined by `+`. On macOS always use `cmd+` for standard shortcuts (`cmd+l`, `cmd+t`, `cmd+n`, `cmd+a`, `cmd+c`, `cmd+v`, `cmd+s`, `cmd+f`), NEVER `ctrl+`. Use only when no visible button exists or for standard editing/navigation.
 6. `key`: Single key press in `value` (`return`, `escape`, `tab`, `space`, `backspace`, `delete`, `up`, `down`, `left`, `right`). Never put `+` combos in `key`.
 7. `scroll`: Scroll with `delta_y` (negative scrolls down, positive scrolls up).
+8. `drag`: Drag smoothly from `(from_x, from_y)` to `(to_x, to_y)` in normalized `0.0..1.0` coordinates (for drawing strokes, sliders, or drag-and-drop). Multiple consecutive `drag` strokes may be emitted in one turn.
 
 Strict rules:
 - Never invent, guess, or reuse an old `element_id`; valid IDs come only from THIS turn's `[id=...]` lines.
@@ -1162,7 +1430,7 @@ Strict rules:
 
     private static let actionStreamPrompt = plannerContract + """
 Return ONLY one compact JSON object with `"actions"` first and `"result"` second (no Markdown, no commentary):
-{"actions":[{"type":"press_element|focus_element|type|click|double_click|right_click|hotkey|key|open_app|scroll|wait", ...}],"result":{"done":false,"summary":"short step summary","reply":null}}
+{"actions":[{"type":"press_element|focus_element|type|click|double_click|right_click|drag|hotkey|key|open_app|scroll|wait", ...}],"result":{"done":false,"summary":"short step summary","reply":null}}
 """
 
     fileprivate static let systemPrompt = plannerContract + """
@@ -1190,7 +1458,7 @@ Return ONLY one compact JSON object (no Markdown, no commentary):
         }
         let excludedTokens = [
             "embedding", "whisper", "tts", "dall-e", "moderation",
-            "babbage", "davinci", "ada", "transcribe", "imagen",
+            "babbage", "davinci", "transcribe", "imagen",
             "veo", "aqa", "rerank", "sora", "omni-moderation"
         ]
         var seen = Set<String>()
@@ -1201,7 +1469,8 @@ Return ONLY one compact JSON object (no Markdown, no commentary):
         }
         let filtered = unique.filter { id in
             let lower = id.lowercased()
-            return !excludedTokens.contains(where: { lower.contains($0) })
+            let isAda = lower == "ada" || lower.hasPrefix("ada-") || lower.contains("-ada")
+            return !isAda && !excludedTokens.contains(where: { lower.contains($0) })
         }
         return filtered.isEmpty ? unique : filtered
     }
@@ -1280,6 +1549,8 @@ struct AnthropicProvider: ModelProvider {
         accessibilityTree: String,
         screenshotJPEG: Data,
         previousSteps: [String],
+        recentMemory: [String] = [],
+        longTermMemory: [String] = [],
         onPartialFeedback: @escaping @Sendable (String) -> Void
     ) async throws -> Plan {
         let base = config.endpoint
@@ -1300,7 +1571,9 @@ struct AnthropicProvider: ModelProvider {
         let userText = OpenAICompatibleProvider.buildUserPrompt(
             task: task,
             accessibilityTree: accessibilityTree,
-            previousSteps: previousSteps
+            previousSteps: previousSteps,
+            recentMemory: recentMemory,
+            longTermMemory: longTermMemory
         )
         let body: [String: Any] = [
             "model": config.model,
@@ -1341,8 +1614,14 @@ struct AnthropicProvider: ModelProvider {
 
         struct Block: Decodable { let type: String; let text: String? }
         struct Response: Decodable { let content: [Block] }
-        let decoded = try JSONDecoder().decode(Response.self, from: data)
-        guard let text = decoded.content.first(where: { $0.type == "text" })?.text, !text.isEmpty else {
+        let decoded: Response
+        do {
+            decoded = try JSONDecoder().decode(Response.self, from: data)
+        } catch {
+            throw ProviderError.invalidResponse("Invalid Anthropic response envelope")
+        }
+        let text = decoded.content.filter { $0.type == "text" }.compactMap(\.text).joined()
+        guard !text.isEmpty else {
             throw ProviderError.invalidResponse("Empty Anthropic content")
         }
         let jsonString = OpenAICompatibleProvider.extractJSONObject(from: text)

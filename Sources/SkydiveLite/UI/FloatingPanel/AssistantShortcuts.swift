@@ -10,7 +10,13 @@ struct AssistantShortcut: Codable, Equatable {
             .filter { modifiers & UInt32($0.0) != 0 }.map { $0.1 }
         return (parts + [keyLabel]).joined(separator: " + ")
     }
-    var encoded: String { String(data: try! JSONEncoder().encode(self), encoding: .utf8)! }
+    var encoded: String {
+        guard let data = try? JSONEncoder().encode(self),
+              let text = String(data: data, encoding: .utf8) else {
+            return keyLabel
+        }
+        return text
+    }
     static func decode(_ value: String) -> AssistantShortcut? {
         if value.isEmpty { return nil }
         let defaults: [String: (UInt32, String)] = ["K": (49, "Space"), "V": (9, "V"), "M": (46, "M")]
@@ -72,7 +78,7 @@ struct ShortcutSettingRow: View {
                     ShortcutRecorder(value: $value, otherValues: otherValues, isEnglish: isEnglish,
                                      onRecording: { recording = $0; error = ""; preview = "" },
                                      onError: { error = $0 }, onPreview: { preview = $0; error = "" })
-                        .frame(width: isEnglish ? 48 : 30, height: 28)
+                        .frame(width: 48, height: 28)
 
                 }
             }
@@ -206,7 +212,9 @@ final class ShortcutRecorderButton: NSButton {
         recording = false
         title = isEnglish ? "Change" : "修改"
         onRecording?(false)
-        AssistantShortcuts.shared.register()
+        DispatchQueue.main.async {
+            AssistantShortcuts.shared.register()
+        }
     }
 
     override func resignFirstResponder() -> Bool {
@@ -403,6 +411,9 @@ final class ShortcutRecorderButton: NSButton {
                 guard !holdingVoice, let agent else { return }
                 if agent.sessionState.isBusy { agent.stopTask() }
                 show()
+                if agent.recording && agent.continuousVoiceInput {
+                    agent.stopAllVoiceInput()
+                }
                 guard !agent.recording else { return }
                 holdingVoice = true
                 agent.toggleVoice()
@@ -509,9 +520,19 @@ final class ShortcutRecorderButton: NSButton {
     func hide() {
         executingTask = false
         endVoice(autoSubmit: false)
-        if agent?.recording == true { agent?.toggleVoice() }
+        agent?.stopAllVoiceInput()
         ScreenCaptureRing.shared.stop()
         panel?.orderOut(nil)
+        updatePanelVisibility(false)
+    }
+
+    private func updatePanelVisibility(_ visible: Bool) {
+        guard let agent, let host = panel?.contentView as? NSHostingView<AssistantInputPanel> else { return }
+        host.rootView = AssistantInputPanel(
+            agent: agent,
+            isVisible: visible,
+            close: { [weak self] in self?.hide() }
+        )
     }
 
     func show() {
@@ -545,6 +566,7 @@ final class ShortcutRecorderButton: NSButton {
             }
             let host = NSHostingView(rootView: AssistantInputPanel(
                 agent: agent,
+                isVisible: true,
                 close: { [weak self] in self?.hide() }
             ))
             host.frame = NSRect(origin: .zero, size: panelSize)
@@ -559,6 +581,8 @@ final class ShortcutRecorderButton: NSButton {
                 ))
             }
             panel = window
+        } else {
+            updatePanelVisibility(true)
         }
         panel?.level = .statusBar
         panel?.ignoresMouseEvents = false

@@ -1,8 +1,10 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import ImageIO
 import OSLog
 import ScreenCaptureKit
+import UniformTypeIdentifiers
 
 struct CapturedTarget: Equatable, Sendable {
     var displayID: CGDirectDisplayID
@@ -48,7 +50,7 @@ enum ScreenCaptureService {
         let capturedTarget: CapturedTarget
 
         if settings.sharedCaptureSource == "app" {
-            let targetID = !settings.sharedCaptureApp.isEmpty ? settings.sharedCaptureApp : settings.targetBundleID
+            let targetID = settings.effectiveCaptureBundleID
             let appWindows = shareable.windows.filter {
                 $0.owningApplication?.bundleIdentifier == targetID &&
                 $0.windowLayer == 0 &&
@@ -83,15 +85,22 @@ enum ScreenCaptureService {
             filter = SCContentFilter(display: display, excludingApplications: ownApps, exceptingWindows: [])
             sourceBounds = CGDisplayBounds(display.displayID)
             let activeApp = AccessibilityContext.resolveTargetApplication(bundleID: "")
+            let windowOrder = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+                as? [[String: Any]] ?? []
             let activeWin: SCWindow? = activeApp.flatMap { app in
                 let pid = app.processIdentifier
-                return shareable.windows.first(where: { win in
+                let candidates = shareable.windows.filter { win in
                     win.owningApplication?.processID == pid &&
                     win.windowLayer == 0 &&
                     win.frame.width > 80 &&
                     win.frame.height > 80 &&
                     sourceBounds.intersects(win.frame)
-                })
+                }
+                let byID = Dictionary(candidates.map { ($0.windowID, $0) }, uniquingKeysWith: { first, _ in first })
+                return windowOrder.lazy
+                    .compactMap { $0[kCGWindowNumber as String] as? CGWindowID }
+                    .compactMap { byID[$0] }
+                    .first ?? candidates.first
             }
             capturedTarget = CapturedTarget(
                 displayID: display.displayID,
@@ -162,28 +171,50 @@ enum ScreenCaptureService {
 
     /// Resolves the top-most visible non-self application window on the specified display
     /// using CGWindowList so even cached ScreenCaptureRing frames bind to the exact app & window.
-    static func resolveFrontmostWindowTarget(on displayID: CGDirectDisplayID) -> CapturedTarget {
+    static func resolveFrontmostWindowTarget(on displayID: CGDirectDisplayID, requiredPID: pid_t? = nil) -> CapturedTarget {
         let ownPID = ProcessInfo.processInfo.processIdentifier
         let displayBounds = CGDisplayBounds(displayID)
         if let infoList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
-            for win in infoList {
-                guard let layer = win[kCGWindowLayer as String] as? Int, layer == 0,
+            let candidates: [(pid: pid_t, winID: CGWindowID, rect: CGRect, layer: Int)] = infoList.compactMap { win in
+                guard let layer = win[kCGWindowLayer as String] as? Int, (0...25).contains(layer),
                       let pid = win[kCGWindowOwnerPID as String] as? pid_t, pid != ownPID,
+                      (requiredPID == nil || pid == requiredPID),
                       let winID = win[kCGWindowNumber as String] as? CGWindowID,
                       let b = win[kCGWindowBounds as String] as? [String: Any],
                       let x = b["X"] as? Double, let y = b["Y"] as? Double,
                       let w = b["Width"] as? Double, w > 80,
-                      let h = b["Height"] as? Double, h > 80 else { continue }
+                      let h = b["Height"] as? Double, h > 80 else { return nil }
                 let rect = CGRect(x: x, y: y, width: w, height: h)
                 let center = CGPoint(x: rect.midX, y: rect.midY)
-                guard displayBounds.contains(center),
-                      let app = NSRunningApplication(processIdentifier: pid),
-                      app.activationPolicy == .regular else { continue }
+                guard displayBounds.contains(center) else { return nil }
+                if requiredPID == nil {
+                    guard let app = NSRunningApplication(processIdentifier: pid),
+                          app.activationPolicy == .regular else { return nil }
+                }
+                return (pid, winID, rect, layer)
+            }
+
+            // When no PID is explicitly required, prefer the actual frontmost regular app's
+            // visible window on this display before falling back to z-order.
+            if requiredPID == nil,
+               let front = NSWorkspace.shared.frontmostApplication,
+               front.processIdentifier != ownPID,
+               front.activationPolicy == .regular,
+               let frontWin = candidates.first(where: { $0.pid == front.processIdentifier }) {
                 return CapturedTarget(
                     displayID: displayID,
-                    appPID: pid,
-                    windowNumber: winID,
-                    windowFrame: rect
+                    appPID: frontWin.pid,
+                    windowNumber: frontWin.winID,
+                    windowFrame: frontWin.rect
+                )
+            }
+
+            if let top = candidates.first {
+                return CapturedTarget(
+                    displayID: displayID,
+                    appPID: top.pid,
+                    windowNumber: top.winID,
+                    windowFrame: top.rect
                 )
             }
         }
@@ -218,27 +249,10 @@ enum ScreenCaptureService {
         return nil
     }
 
-    /// Picks the display containing the frontmost non-SkydiveLite window, or the cursor, falling back to main display.
+    /// Picks the display matching `currentActiveDisplayID()` so ScreenCaptureKit and ring validation always agree.
     static func selectActiveDisplay(from shareable: SCShareableContent, ownBundleID: String) -> SCDisplay? {
-        if let frontApp = NSWorkspace.shared.frontmostApplication,
-           frontApp.processIdentifier != ProcessInfo.processInfo.processIdentifier,
-           (ownBundleID.isEmpty || frontApp.bundleIdentifier != ownBundleID) {
-            let pid = frontApp.processIdentifier
-            let frontWindows = shareable.windows.filter { win in
-                win.owningApplication?.processID == pid &&
-                win.windowLayer == 0 &&
-                win.frame.width > 100 &&
-                win.frame.height > 100
-            }
-            if let mainWin = frontWindows.max(by: { a, b in (a.frame.width * a.frame.height) < (b.frame.width * b.frame.height) }) {
-                let center = CGPoint(x: mainWin.frame.midX, y: mainWin.frame.midY)
-                if let match = shareable.displays.first(where: { CGDisplayBounds($0.displayID).contains(center) }) {
-                    return match
-                }
-            }
-        }
-        if let cursor = CGEvent(source: nil)?.location,
-           let match = shareable.displays.first(where: { CGDisplayBounds($0.displayID).contains(cursor) }) {
+        let activeID = currentActiveDisplayID()
+        if let match = shareable.displays.first(where: { $0.displayID == activeID }) {
             return match
         }
         let mainDisplayID = CGMainDisplayID()
@@ -291,11 +305,16 @@ enum ScreenCaptureService {
         return ctx.makeImage() ?? image
     }
 
-    private static func encodeJPEG(_ image: CGImage, quality: CGFloat) throws -> Data {
-        let rep = NSBitmapImageRep(cgImage: image)
-        guard let data = rep.representation(using: .jpeg, properties: [.compressionFactor: quality]) else {
+    static func encodeJPEG(_ image: CGImage, quality: CGFloat) throws -> Data {
+        let data = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) else {
             throw AgentError.screenCapture
         }
-        return data
+        let options: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]
+        CGImageDestinationAddImage(dest, image, options as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else {
+            throw AgentError.screenCapture
+        }
+        return data as Data
     }
 }

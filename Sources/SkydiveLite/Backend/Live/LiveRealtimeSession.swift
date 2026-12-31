@@ -111,7 +111,7 @@ final class GeminiLiveBackend: LiveRealtimeBackend, @unchecked Sendable {
             "setup": [
                 "model": "models/\(model)",
                 "generationConfig": [
-                    "responseModalities": speakReplies ? ["AUDIO"] : ["AUDIO"],
+                    "responseModalities": speakReplies ? ["AUDIO"] : ["TEXT"],
                     "mediaResolution": "MEDIA_RESOLUTION_LOW"
                 ],
                 "systemInstruction": [
@@ -325,12 +325,17 @@ final class OpenAIRealtimeBackend: LiveRealtimeBackend, @unchecked Sendable {
 
     private func buildWebSocketURL() throws -> URL {
         let raw = baseURL.isEmpty ? "https://api.openai.com/v1" : baseURL
-        let wsBase = raw
-            .replacingOccurrences(of: "https://", with: "wss://")
-            .replacingOccurrences(of: "http://", with: "ws://")
-        var comps = URLComponents(string: "\(wsBase)/realtime")
-        comps?.queryItems = [URLQueryItem(name: "model", value: model)]
-        guard let url = comps?.url else { throw ProviderError.invalidEndpoint }
+        guard var comps = URLComponents(string: raw) else { throw ProviderError.invalidEndpoint }
+        switch comps.scheme?.lowercased() {
+        case "https": comps.scheme = "wss"
+        case "http": comps.scheme = "ws"
+        case "wss", "ws": break
+        default: throw ProviderError.invalidEndpoint
+        }
+        let basePath = comps.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        comps.path = basePath.isEmpty ? "/realtime" : "/\(basePath)/realtime"
+        comps.queryItems = [URLQueryItem(name: "model", value: model)]
+        guard let url = comps.url else { throw ProviderError.invalidEndpoint }
         return url
     }
 
@@ -339,7 +344,7 @@ final class OpenAIRealtimeBackend: LiveRealtimeBackend, @unchecked Sendable {
         let url = try buildWebSocketURL()
         var req = URLRequest(url: url)
         req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-        req.setValue("realtime=v1", forHTTPHeaderField: "OpenAI-Beta")
+        // Do not send legacy `OpenAI-Beta: realtime=v1` header when using GA `gpt-realtime` schema.
         let ws = session.webSocketTask(with: req)
         ws.maximumMessageSize = 16 * 1024 * 1024
         lock.withLock {
@@ -548,12 +553,15 @@ final class LiveSessionCoordinator {
     private let audioOutput = LiveAudioOutput()
     private var eventTask: Task<Void, Never>?
     private var frameTask: Task<Void, Never>?
+    private var audioSendTask: Task<Void, Never>?
+    private var audioSendContinuation: AsyncStream<Data>.Continuation?
     private var toolTasks: [String: Task<Void, Never>] = [:]
     private var lastVoiceAt: TimeInterval = 0
     private var lastToolAt: TimeInterval = 0
     private var lastFrameDigest: Int = 0
     private var sessionTranscriptHistory: [String] = []
     private var userTranscriptBuffer = ""
+    private var assistantTranscriptBuffer = ""
     private var isActive = false
 
     /// Returns true if the current provider supports native WebSocket realtime audio streaming.
@@ -598,13 +606,14 @@ final class LiveSessionCoordinator {
         self.isActive = true
         self.sessionTranscriptHistory = []
         self.userTranscriptBuffer = ""
+        self.assistantTranscriptBuffer = ""
         self.lastFrameDigest = 0
         onStatus(settings.isEnglish ? "Connecting \(selectedBackend.displayName)…" : "正在连接 \(selectedBackend.displayName)…")
 
         let tools = Self.liveTools
         let prompt = Self.liveSystemPrompt
 
-        eventTask = Task { @MainActor [weak self] in
+        eventTask = Task { @MainActor [weak self, selectedBackend] in
             guard let self else { return }
             do {
                 try await selectedBackend.connect(systemPrompt: prompt, tools: tools)
@@ -613,52 +622,26 @@ final class LiveSessionCoordinator {
                     ? "Live audio streaming active (\(selectedBackend.displayName))"
                     : "实时音频流已连接（\(selectedBackend.displayName)），随时可开口或打断")
 
-                // 1. Start live PCM16 microphone stream directly into WebSocket
-                self.audioCapture.start(
-                    targetSampleRate: selectedBackend.audioSampleRate,
-                    onChunk: { [weak self, weak selectedBackend] pcm, voiced in
-                        guard let selectedBackend else { return }
-                        let level = LiveAudioCapture.normalizedLevel(pcm16: pcm)
-                        Task { @MainActor [weak self] in
-                            if voiced {
-                                self?.lastVoiceAt = ProcessInfo.processInfo.systemUptime
-                            }
-                            onAudioLevel(level)
-                        }
-                        Task {
-                            try? await selectedBackend.sendAudio(pcm)
-                        }
-                    },
-                    onError: { [weak self] err in
-                        Task { @MainActor [weak self] in
-                            guard let self, self.isActive else { return }
-                            self.stop()
-                            onFallbackToSTT(err)
-                        }
-                    }
+                // 1. Start serialized FIFO PCM16 microphone pump
+                self.startAudioPump(
+                    backend: selectedBackend,
+                    onAudioLevel: onAudioLevel,
+                    onFallbackToSTT: onFallbackToSTT
                 )
 
-                // 2. Start activity-paced screen frame pump (1 fps / 0.5 fps when active, 0.33 fps idle)
-                self.frameTask = Task { [weak self, weak selectedBackend] in
-                    while !Task.isCancelled {
-                        guard let self, let selectedBackend, self.isActive else { break }
-                        let now = ProcessInfo.processInfo.systemUptime
-                        let busy = (now - self.lastVoiceAt) < 1.5 || (now - self.lastToolAt) < 4.0 || !self.toolTasks.isEmpty
-                        let gap = busy ? (1.0 / max(0.2, selectedBackend.maxFPS)) : 3.0
-                        if let frame = try? await ScreenCaptureService.capture(settings: settings) {
-                            let digest = Self.quickDigest(frame.jpegData)
-                            if digest != self.lastFrameDigest {
-                                self.lastFrameDigest = digest
-                                try? await selectedBackend.sendFrame(frame.jpegData)
-                            }
-                        }
-                        try? await Task.sleep(for: .milliseconds(Int(gap * 1000)))
-                    }
-                }
+                // 2. Start activity-paced screen frame pump (with password-field redaction)
+                self.startFramePump(backend: selectedBackend, settings: settings)
 
                 // 3. Consume realtime events (live transcripts, barge-in, audio replies, tool calls)
+                var lastStreamError: String?
                 for await event in selectedBackend.events() {
                     guard self.isActive else { break }
+                    if case .error(let msg) = event {
+                        lastStreamError = msg
+                    }
+                    if case .closed = event {
+                        break
+                    }
                     self.handleEvent(
                         event,
                         backend: selectedBackend,
@@ -669,11 +652,76 @@ final class LiveSessionCoordinator {
                         onStopTask: onStopTask
                     )
                 }
+                // Post-connect WebSocket drop while still active: tear down cleanly and fall back to STT.
+                if self.isActive {
+                    let reason = lastStreamError ?? (settings.isEnglish ? "Live connection closed." : "实时连接已断开")
+                    Self.logger.warning("Live WebSocket closed unexpectedly: \(reason, privacy: .public)")
+                    self.stop()
+                    onFallbackToSTT(reason)
+                }
             } catch {
                 guard self.isActive else { return }
                 Self.logger.warning("Live WebSocket failed, falling back to local STT: \(error.localizedDescription, privacy: .public)")
                 self.stop()
                 onFallbackToSTT(error.localizedDescription)
+            }
+        }
+    }
+
+    private func startAudioPump(
+        backend: LiveRealtimeBackend,
+        onAudioLevel: @escaping @MainActor (Double) -> Void,
+        onFallbackToSTT: @escaping @MainActor (String) -> Void
+    ) {
+        let (stream, continuation) = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingNewest(10))
+        self.audioSendContinuation = continuation
+        self.audioSendTask = Task {
+            for await pcm in stream {
+                if Task.isCancelled { break }
+                try? await backend.sendAudio(pcm)
+            }
+        }
+
+        self.audioCapture.start(
+            targetSampleRate: backend.audioSampleRate,
+            onChunk: { [weak self] pcm, voiced in
+                let level = LiveAudioCapture.normalizedLevel(pcm16: pcm)
+                continuation.yield(pcm)
+                Task { @MainActor [weak self] in
+                    if voiced {
+                        self?.lastVoiceAt = ProcessInfo.processInfo.systemUptime
+                    }
+                    onAudioLevel(level)
+                }
+            },
+            onError: { [weak self] err in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isActive else { return }
+                    self.stop()
+                    onFallbackToSTT(err)
+                }
+            }
+        )
+    }
+
+    private func startFramePump(backend: LiveRealtimeBackend, settings: BackendSettings) {
+        self.frameTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let self, self.isActive else { break }
+                let now = ProcessInfo.processInfo.systemUptime
+                let busy = (now - self.lastVoiceAt) < 1.5 || (now - self.lastToolAt) < 4.0 || !self.toolTasks.isEmpty
+                let gap = busy ? (1.0 / max(0.2, backend.maxFPS)) : 3.0
+                let secureRects: [CGRect] = settings.maskSensitiveInfo
+                    ? AccessibilityContext.secureFieldRects(bundleID: settings.effectiveCaptureBundleID)
+                    : []
+                if let frame = try? await ScreenCaptureService.capture(settings: settings, secureFieldRects: secureRects) {
+                    let digest = Self.quickDigest(frame.jpegData)
+                    if digest != self.lastFrameDigest {
+                        self.lastFrameDigest = digest
+                        try? await backend.sendFrame(frame.jpegData)
+                    }
+                }
+                try? await Task.sleep(for: .milliseconds(Int(gap * 1000)))
             }
         }
     }
@@ -706,7 +754,11 @@ final class LiveSessionCoordinator {
             onStopTask()
         case .transcriptIn(let text, let final):
             if final {
-                userTranscriptBuffer = text
+                if !userTranscriptBuffer.isEmpty && !text.hasPrefix(userTranscriptBuffer) && text.count < userTranscriptBuffer.count {
+                    userTranscriptBuffer += text
+                } else {
+                    userTranscriptBuffer = text
+                }
             } else {
                 userTranscriptBuffer += text
             }
@@ -715,10 +767,22 @@ final class LiveSessionCoordinator {
             if !combined.isEmpty {
                 onTranscript(combined, final)
             }
-        case .transcriptOut(let text, _):
-            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        case .transcriptOut(let text, let final):
+            if final {
+                if !text.isEmpty && !assistantTranscriptBuffer.isEmpty && text.hasPrefix(assistantTranscriptBuffer) {
+                    assistantTranscriptBuffer = text
+                } else {
+                    assistantTranscriptBuffer += text
+                }
+            } else {
+                assistantTranscriptBuffer += text
+            }
+            let trimmed = assistantTranscriptBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
                 onStatus(trimmed)
+            }
+            if final {
+                assistantTranscriptBuffer = ""
             }
         case .audioOut(let pcm):
             if settings.speakReplies {
@@ -749,7 +813,9 @@ final class LiveSessionCoordinator {
             toolTasks[id] = t
         case .error(let msg):
             onStatus(settings.isEnglish ? "Live stream warning: \(msg)" : "实时音频流提示：\(msg)")
-        case .turnComplete, .closed:
+        case .turnComplete:
+            assistantTranscriptBuffer = ""
+        case .closed:
             break
         }
     }
@@ -815,8 +881,14 @@ final class LiveSessionCoordinator {
             do {
                 let bounds = CGDisplayBounds(ScreenCaptureService.currentActiveDisplayID())
                 let monitor = UserTakeoverMonitor(enabled: settings.pauseWhenPointerMoves)
+                AssistantShortcuts.shared.suspendPanelForExecution()
+                DesktopBuddyOverlay.shared.suspendForExecution()
+                defer {
+                    DesktopBuddyOverlay.shared.restoreAfterExecution()
+                    AssistantShortcuts.shared.restorePanelAfterExecution()
+                    monitor.stop()
+                }
                 monitor.start()
-                defer { monitor.stop() }
                 try await ActionExecutor.perform(action, screenBounds: bounds, capturedTarget: nil, settings: settings, takeoverMonitor: monitor)
                 return ["ok": true]
             } catch {
@@ -835,6 +907,10 @@ final class LiveSessionCoordinator {
 
     func stop() {
         isActive = false
+        audioSendContinuation?.finish()
+        audioSendContinuation = nil
+        audioSendTask?.cancel()
+        audioSendTask = nil
         audioCapture.stop()
         audioOutput.stop()
         frameTask?.cancel()
@@ -842,6 +918,7 @@ final class LiveSessionCoordinator {
         eventTask?.cancel()
         eventTask = nil
         cancelAllToolTasks()
+        assistantTranscriptBuffer = ""
         let current = backend
         backend = nil
         if let current {

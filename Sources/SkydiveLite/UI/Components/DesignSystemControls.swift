@@ -128,6 +128,8 @@ struct AccentToggle: View {
                 }
         )
         .accessibilityAddTraits(.isButton)
+        .accessibilityValue(isOn ? "On" : "Off")
+        .accessibilityAction { isOn.toggle() }
     }
 }
 
@@ -187,10 +189,19 @@ struct AccentColorPickerControl: View {
     var pillSurface: Color
     var pillBorder: Color
 
+    @AppStorage("appLanguage") private var appLanguage = "zh-CN"
     @State private var hexInput: String = ""
     @State private var hue: Double = 0.58
     @State private var saturation: Double = 0.96
     @State private var brightness: Double = 1.0
+
+    private var isEnglish: Bool {
+        switch appLanguage {
+        case "en-US": return true
+        case "zh-CN": return false
+        default: return !(Locale.preferredLanguages.first?.lowercased().hasPrefix("zh") ?? true)
+        }
+    }
 
     private var isOpen: Bool { openID == id }
     private var activeColor: Color {
@@ -214,7 +225,7 @@ struct AccentColorPickerControl: View {
                     .overlay(Circle().stroke(Color.white.opacity(0.35), lineWidth: 1))
             }
             .buttonStyle(.plain)
-            .help("打开调色盘")
+            .help(isEnglish ? "Open color picker" : "打开调色盘")
 
             TextField(defaultHex, text: $hexInput)
                 .textFieldStyle(.plain)
@@ -413,23 +424,31 @@ private struct DropdownScrollView<Content: View>: NSViewRepresentable {
 
 struct OverlayScrollViewConfigurator: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView {
-        let view = NSView()
-        DispatchQueue.main.async { configure(view) }
-        return view
+        OverlayConfiguratorView()
     }
     func updateNSView(_ nsView: NSView, context: Context) {
-        DispatchQueue.main.async { configure(nsView) }
+        (nsView as? OverlayConfiguratorView)?.configureIfNeeded()
     }
-    private func configure(_ view: NSView) {
-        var current: NSView? = view
-        while let parent = current?.superview {
-            if let scrollView = parent as? NSScrollView {
-                scrollView.scrollerStyle = .overlay
-                scrollView.drawsBackground = false
-                scrollView.hasHorizontalScroller = false
-                break
+    private final class OverlayConfiguratorView: NSView {
+        private var configured = false
+        override func viewDidMoveToSuperview() {
+            super.viewDidMoveToSuperview()
+            configured = false
+            configureIfNeeded()
+        }
+        func configureIfNeeded() {
+            guard !configured else { return }
+            var current: NSView? = self
+            while let parent = current?.superview {
+                if let scrollView = parent as? NSScrollView {
+                    scrollView.scrollerStyle = .overlay
+                    scrollView.drawsBackground = false
+                    scrollView.hasHorizontalScroller = false
+                    configured = true
+                    break
+                }
+                current = parent
             }
-            current = parent
         }
     }
 }
@@ -825,7 +844,7 @@ struct PermissionRow: View {
                     .font(.system(size: 12))
                     .lineLimit(1)
                     .foregroundStyle(granted ? Color(red: 0.16, green: 0.72, blue: 0.50) : Color.red)
-                    .frame(width: isEnglish ? 90 : 42, height: 28, alignment: .trailing)
+                    .frame(width: 90, height: 28, alignment: .trailing)
                 Button(action: onOpen) {
                     Text(action)
                         .font(.system(size: 12))

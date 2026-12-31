@@ -65,6 +65,14 @@ struct MainView: View {
     @AppStorage("maskSensitiveInfo") private var maskSensitiveInfo = true
     @AppStorage("sharedCaptureSource") private var sharedCaptureSource = "screen"
     @AppStorage("sharedCaptureApp") private var sharedCaptureApp = ""
+    @State private var showMemoryManager = false
+
+    @State private var suppressKeychainWrite = false
+    @State private var keychainSaveTask: Task<Void, Never>?
+    private static let cachedAboutIcon: NSImage? = NSImage(
+        contentsOf: Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/skydive-lite-about-icon.png")
+    )
+    private static let appVersionString: String = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.0"
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var systemIsDark: Bool = (UserDefaults.standard.string(forKey: "AppleInterfaceStyle") == "Dark")
@@ -331,8 +339,45 @@ struct MainView: View {
             UserDefaults.standard.set(value, forKey: "providerModel_\(modelProvider)")
         }
         .onChange(of: agent.targetBundleID) { _, value in UserDefaults.standard.set(value, forKey: "targetApp") }
-        .onChange(of: agent.apiKey) { _, value in Keychain.write(value, account: modelProvider) }
-        .onChange(of: agent.voiceLocaleIdentifier) { _, value in UserDefaults.standard.set(value, forKey: "voiceLocale") }
+        .onChange(of: agent.apiKey) { _, value in
+            guard !suppressKeychainWrite else { return }
+            let targetProvider = modelProvider
+            keychainSaveTask?.cancel()
+            keychainSaveTask = Task {
+                try? await Task.sleep(for: .milliseconds(300))
+                guard !Task.isCancelled else { return }
+                Keychain.write(value, account: targetProvider)
+            }
+        }
+        .onChange(of: agent.voiceLocaleIdentifier) { _, value in
+            UserDefaults.standard.set(value, forKey: "voiceLocale")
+            SpeechInput.shared.setLocale(value)
+        }
+        .onChange(of: voiceInputDeviceID) { _, _ in
+            if realtimeVoiceEnabled && agent.recording {
+                agent.setRealtimeVoiceInteraction(true)
+            }
+        }
+        .onChange(of: visionDetail) { _, _ in
+            ScreenCaptureRing.shared.warmUp(settings: BackendSettings.current(endpoint: agent.endpoint, model: agent.model, targetBundleID: agent.targetBundleID))
+        }
+        .onChange(of: selection) { _, newSection in
+            if newSection != .voice {
+                VoicePreviewPlayer.shared.stop()
+                playingSampleVoiceID = nil
+            }
+        }
+        .onChange(of: openDropdownID) { _, newID in
+            if newID == "voiceDevice" {
+                refreshAudioInputDevices()
+            }
+        }
+        .onDisappear {
+            keychainSaveTask?.cancel()
+            Keychain.write(agent.apiKey, account: modelProvider)
+            VoicePreviewPlayer.shared.stop()
+            playingSampleVoiceID = nil
+        }
         .onChange(of: appearanceMode) { _, mode in
             applyAppAppearance(mode)
         }
@@ -394,7 +439,7 @@ struct MainView: View {
             refreshAudioInputDevices()
             applyAppAppearance(appearanceMode)
             DesktopBuddyOverlay.shared.attach(agent: agent)
-            if realtimeVoiceEnabled {
+            if realtimeVoiceEnabled && !agent.recording {
                 agent.setRealtimeVoiceInteraction(true)
             }
         }
@@ -546,6 +591,27 @@ struct MainView: View {
                         panelDivider
 
                         SettingsRow(
+                            title: t("指针速度", "Pointer speed"),
+                            detail: t("调整鼠标移动与打字节奏", "Adjust cursor glide and typing cadence"),
+                            primary: primaryText,
+                            secondary: secondaryText
+                        ) {
+                            CapsuleDropdown(
+                                id: "pointerSpeed",
+                                openID: $openDropdownID,
+                                options: PointerSpeedOption.allCases.map { ($0.rawValue, $0.label(isEnglish: isEnglish)) },
+                                selection: $pointerSpeed,
+                                isDark: isDark,
+                                primaryText: primaryText,
+                                secondaryText: secondaryText,
+                                menuWidth: 148
+                            )
+                        }
+                        .zIndex(openDropdownID == "pointerSpeed" ? 100 : 0)
+
+                        panelDivider
+
+                        SettingsRow(
                             title: t("显示桌面助手浮标", "Show the buddy"),
                             detail: t("在屏幕边缘显示助手状态浮标", "Show the assistant status indicator at the edge of the screen"),
                             primary: primaryText,
@@ -567,7 +633,7 @@ struct MainView: View {
                     }
                 }
             }
-            .zIndex(openDropdownID == "executionDelay" ? 50 : 0)
+            .zIndex((openDropdownID == "executionDelay" || openDropdownID == "pointerSpeed") ? 50 : 0)
 
             VStack(alignment: .leading, spacing: 0) {
                 sectionLabel(t("外观", "Appearance"))
@@ -717,6 +783,31 @@ struct MainView: View {
                             )
                         }
                         .zIndex(openDropdownID == "voiceActiveModel" ? 100 : 0)
+                        panelDivider
+
+                        SettingsRow(
+                            title: t("识别语言", "Recognition language"),
+                            detail: "",
+                            primary: primaryText,
+                            secondary: secondaryText
+                        ) {
+                            CapsuleDropdown(
+                                id: "voiceLocale",
+                                openID: $openDropdownID,
+                                options: [
+                                    ("auto", t("自动跟随系统", "System default")),
+                                    ("zh-CN", "简体中文"),
+                                    ("en-US", "English")
+                                ],
+                                selection: $agent.voiceLocaleIdentifier,
+                                isDark: isDark,
+                                primaryText: primaryText,
+                                secondaryText: secondaryText,
+                                menuWidth: 236,
+                                buttonWidth: 204
+                            )
+                        }
+                        .zIndex(openDropdownID == "voiceLocale" ? 100 : 0)
                         panelDivider
                         SettingsRow(
                             title: t("实时语音交互", "Realtime voice interaction"),
@@ -1148,7 +1239,9 @@ struct MainView: View {
                     let savedModel = defaults.string(forKey: "providerModel_\(newID)")
                     agent.endpoint = savedEndpoint ?? next.defaultEndpoint
                     agent.model = savedModel ?? (next.models.first ?? "")
+                    suppressKeychainWrite = true
                     agent.apiKey = Keychain.read(account: newID) ?? ""
+                    DispatchQueue.main.async { suppressKeychainWrite = false }
                 }
             }
         )
@@ -1494,7 +1587,7 @@ struct MainView: View {
                 await MainActor.run {
                     fetchedModelsByProvider[providerID] = models
                     guard modelProvider == providerID else { return }
-                    if (agent.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !models.contains(agent.model)),
+                    if agent.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                        let first = models.first {
                         agent.model = first
                     }
@@ -1580,7 +1673,10 @@ struct MainView: View {
                             CapsuleDropdown(
                                 id: "confirmationTimeout",
                                 openID: $openDropdownID,
-                                options: (1...10).map { (String($0), "\($0) \(t("秒", "seconds"))") },
+                                options: (1...10).map { n in
+                                    let unit = isEnglish ? (n == 1 ? "second" : "seconds") : "秒"
+                                    return (String(n), "\(n) \(unit)")
+                                },
                                 selection: Binding(
                                     get: { String(highRiskCountdownSeconds) },
                                     set: { highRiskCountdownSeconds = Int($0) ?? 3 }
@@ -1793,6 +1889,66 @@ struct MainView: View {
                 if value == "sharedCaptureSource" || value == "sharedCaptureApp" { agent.refreshApps() }
             }
 
+            VStack(alignment: .leading, spacing: 0) {
+                sectionLabel(t("任务记忆", "Task Memory"))
+                SettingsPanel(surface: panelBackground, border: panelBorder) {
+                    SettingsRow(
+                        title: t("短期与长期记忆", "Short- & Long-Term Memory"),
+                        detail: t(
+                            "已保存 \(agent.shortTermMemoryCount) 条短期任务、\(agent.longTermMemoryCount) 条长期偏好与经验（仅存本机）",
+                            "Saved \(agent.shortTermMemoryCount) recent tasks and \(agent.longTermMemoryCount) preferences & lessons (local only)"
+                        ),
+                        primary: primaryText,
+                        secondary: secondaryText
+                    ) {
+                        HStack(spacing: 8) {
+                            Button {
+                                showMemoryManager = true
+                            } label: {
+                                Text(t("管理", "Manage"))
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(primaryText)
+                                    .frame(width: 60, height: 28)
+                                    .background(pillSurface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(pillBorder, lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                agent.openMemoryFolder()
+                            } label: {
+                                Text(t("打开目录", "Open Folder"))
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(primaryText)
+                                    .frame(width: 78, height: 28)
+                                    .background(pillSurface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(pillBorder, lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                agent.clearAllMemory()
+                            } label: {
+                                Text(t("清空", "Clear"))
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(primaryText)
+                                    .frame(width: 58, height: 28)
+                                    .background(pillSurface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(pillBorder, lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+            .sheet(isPresented: $showMemoryManager) {
+                MemoryManagerSheet(
+                    isDark: isDark,
+                    isEnglish: isEnglish,
+                    accentColor: accentColor,
+                    onCompact: { agent.compactMemoryNow() }
+                )
+            }
         }
     }
 
@@ -1809,7 +1965,7 @@ struct MainView: View {
     private var aboutPage: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 14) {
-                if let icon = NSImage(contentsOf: Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/skydive-lite-about-icon.png")) {
+                if let icon = Self.cachedAboutIcon {
                     Image(nsImage: icon)
                         .interpolation(.high)
                         .resizable()
@@ -1826,7 +1982,7 @@ struct MainView: View {
                     Text("OpenDive")
                         .font(.system(size: 14, weight: textWeight))
                         .foregroundStyle(primaryText)
-                    Text(t("版本 1.0.0，原生 macOS 桌面助手", "Version 1.0.0, native macOS desktop assistant"))
+                    Text(t("版本 \(Self.appVersionString)，原生 macOS 桌面助手", "Version \(Self.appVersionString), native macOS desktop assistant"))
                         .font(.system(size: 12))
                         .foregroundStyle(secondaryText)
                 }

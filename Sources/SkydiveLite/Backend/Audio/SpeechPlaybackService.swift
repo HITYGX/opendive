@@ -1,16 +1,17 @@
 import AVFoundation
 import Foundation
 
-/// Dedicated speech playback service for reading assistant replies aloud.
-/// Caches system voices once and maps persona IDs (`aoede`, `kore`, `puck`, `charon`)
-/// to the highest-quality installed macOS voice matching the reply language and persona.
+/// Dedicated speech playback service for reading assistant replies and per-step narration aloud.
+/// Selects the highest-quality natural installed macOS voice matching the reply language and persona,
+/// and keeps queued step narration bounded so audio never lags far behind execution.
 @MainActor
-final class SpeechPlaybackService: SpeechSynthesizing {
+final class SpeechPlaybackService: NSObject, SpeechSynthesizing, AVSpeechSynthesizerDelegate {
     static let shared = SpeechPlaybackService()
     private let synthesizer = AVSpeechSynthesizer()
-    private lazy var cachedVoices: [AVSpeechSynthesisVoice] = AVSpeechSynthesisVoice.speechVoices()
+    private var cachedVoices: [AVSpeechSynthesisVoice] = []
     private var lastSpokenText = ""
     private var lastSpokenTime: TimeInterval = 0
+    private var queuedUtteranceCount = 0
 
     private static let noveltyVoiceNames: Set<String> = [
         "grandma", "grandpa", "rocko", "reed", "eddy", "flo", "sandy", "shelley",
@@ -31,7 +32,15 @@ final class SpeechPlaybackService: SpeechSynthesizing {
         "charon": PersonaProfile(preferredFemale: false, pitchMultiplier: 0.90, rateOffset: -0.03)
     ]
 
-    init() {}
+    var isSpeaking: Bool {
+        synthesizer.isSpeaking || queuedUtteranceCount > 0
+    }
+
+    override init() {
+        super.init()
+        synthesizer.delegate = self
+        cachedVoices = AVSpeechSynthesisVoice.speechVoices()
+    }
 
     func speak(_ text: String?, settings: BackendSettings, interrupt: Bool = true) {
         guard settings.speakReplies,
@@ -50,14 +59,21 @@ final class SpeechPlaybackService: SpeechSynthesizing {
 
         if interrupt {
             stop()
+            lastSpokenText = trimmed
+            lastSpokenTime = now
+        } else if queuedUtteranceCount >= 2 {
+            // Bound queued narration so rapid steps never fall many seconds behind execution.
+            synthesizer.stopSpeaking(at: .immediate)
+            queuedUtteranceCount = 0
         }
+
         let utterance = AVSpeechUtterance(string: trimmed)
         let normalized = min(max(settings.spokenRate, 0.0), 1.0)
-        // Map default 0.5 -> AVSpeechUtteranceDefaultSpeechRate (~0.50) instead of sluggish 0.325
+        // Map default 0.5 -> AVSpeechUtteranceDefaultSpeechRate (~0.50)
         var rate: Float = 0.36 + Float(normalized) * 0.28
 
         let voiceID = settings.spokenVoiceName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let isChinese = containsCJK(trimmed)
+        let isChinese = isPredominantlyChinese(trimmed)
 
         if let profile = Self.personaProfiles[voiceID.lowercased()] {
             if let matched = bestSystemVoice(isChinese: isChinese, preferFemale: profile.preferredFemale) {
@@ -66,7 +82,7 @@ final class SpeechPlaybackService: SpeechSynthesizing {
             utterance.pitchMultiplier = profile.pitchMultiplier
             rate = min(max(rate + profile.rateOffset, AVSpeechUtteranceMinimumSpeechRate), AVSpeechUtteranceMaximumSpeechRate)
         } else if voiceID != "default", !voiceID.isEmpty {
-            if let exact = cachedVoices.first(where: { $0.name == voiceID || $0.identifier == voiceID }) {
+            if let exact = findVoice(matching: voiceID) {
                 utterance.voice = exact
             } else if let fallback = bestSystemVoice(isChinese: isChinese, preferFemale: true) {
                 utterance.voice = fallback
@@ -77,16 +93,44 @@ final class SpeechPlaybackService: SpeechSynthesizing {
 
         utterance.rate = rate
         utterance.volume = 1.0
+        queuedUtteranceCount += 1
         synthesizer.speak(utterance)
     }
 
     func stop() {
-        if synthesizer.isSpeaking {
-            synthesizer.stopSpeaking(at: .immediate)
+        synthesizer.stopSpeaking(at: .immediate)
+        queuedUtteranceCount = 0
+        lastSpokenText = ""
+        lastSpokenTime = 0
+    }
+
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.queuedUtteranceCount = max(0, self.queuedUtteranceCount - 1)
         }
     }
 
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.queuedUtteranceCount = max(0, self.queuedUtteranceCount - 1)
+        }
+    }
+
+    private func findVoice(matching voiceID: String) -> AVSpeechSynthesisVoice? {
+        if let exact = cachedVoices.first(where: { $0.name == voiceID || $0.identifier == voiceID }) {
+            return exact
+        }
+        // Refresh dynamically in case a new voice was installed at runtime.
+        cachedVoices = AVSpeechSynthesisVoice.speechVoices()
+        return cachedVoices.first(where: { $0.name == voiceID || $0.identifier == voiceID })
+    }
+
     private func bestSystemVoice(isChinese: Bool, preferFemale: Bool) -> AVSpeechSynthesisVoice? {
+        if cachedVoices.isEmpty {
+            cachedVoices = AVSpeechSynthesisVoice.speechVoices()
+        }
         let langPrefix = isChinese ? "zh" : "en"
         let exactLocale = isChinese ? "zh-cn" : "en-us"
         let candidates = cachedVoices.filter { $0.language.lowercased().hasPrefix(langPrefix) }
@@ -125,9 +169,17 @@ final class SpeechPlaybackService: SpeechSynthesizing {
         }
     }
 
-    private func containsCJK(_ text: String) -> Bool {
-        text.unicodeScalars.contains { scalar in
-            (0x4E00...0x9FFF).contains(scalar.value) || (0x3400...0x4DBF).contains(scalar.value)
+    private func isPredominantlyChinese(_ text: String) -> Bool {
+        var cjk = 0
+        var latin = 0
+        for scalar in text.unicodeScalars {
+            if (0x4E00...0x9FFF).contains(scalar.value) || (0x3400...0x4DBF).contains(scalar.value) {
+                cjk += 1
+            } else if scalar.isASCII && ((scalar.value >= 65 && scalar.value <= 90) || (scalar.value >= 97 && scalar.value <= 122)) {
+                latin += 1
+            }
         }
+        guard cjk > 0 else { return false }
+        return cjk >= 2 || cjk * 2 >= latin
     }
 }

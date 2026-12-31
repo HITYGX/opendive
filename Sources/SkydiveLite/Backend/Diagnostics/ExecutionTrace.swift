@@ -37,16 +37,16 @@ final class ExecutionTrace: @unchecked Sendable {
         sanitized["event"] = event
         sanitized["elapsed_ms"] = elapsedMs
 
-        writer.async { [weak self] in
-            guard let self else { return }
+        writer.async {
             sanitized["timestamp"] = self.isoFormatter.string(from: now)
             guard JSONSerialization.isValidJSONObject(sanitized),
-                  let data = try? JSONSerialization.data(withJSONObject: sanitized, options: [.sortedKeys]) else {
+                  var data = try? JSONSerialization.data(withJSONObject: sanitized, options: [.sortedKeys]) else {
                 return
             }
+            data.append(10)
             do {
                 let handle = try self.ensureEventsHandle()
-                try handle.write(contentsOf: data + Data([10]))
+                try handle.write(contentsOf: data)
             } catch {
                 Self.logger.error("Diagnostic write failed: \(error.localizedDescription, privacy: .public)")
             }
@@ -69,11 +69,8 @@ final class ExecutionTrace: @unchecked Sendable {
         if let pid = frame.target.appPID { fields["app_pid"] = pid }
         if let id = frame.target.windowNumber { fields["window_id"] = id }
         if let bounds = frame.target.windowFrame { fields["window_frame"] = Self.rect(bounds) }
-        writer.async { [weak self] in
-            guard let self else { return }
-            fields["frame_timestamp"] = self.isoFormatter.string(from: frameTimestamp)
-            self.record(label, fields)
-        }
+        fields["frame_timestamp"] = ISO8601DateFormatter().string(from: frameTimestamp)
+        record(label, fields)
     }
 
     func action(_ action: PlannedAction, event: String, step: Int) {
@@ -91,8 +88,7 @@ final class ExecutionTrace: @unchecked Sendable {
 
     func save(_ data: Data, name: String) {
         let directory = directory
-        writer.async { [weak self] in
-            guard let self else { return }
+        writer.async {
             do {
                 try self.prepareDirectoryIfNeeded()
                 let url = directory.appendingPathComponent(name)

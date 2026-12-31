@@ -117,10 +117,13 @@ enum FastFileDownloader {
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                delegate.continuation = continuation
-                let task = session.dataTask(with: request)
-                delegate.task = task
-                task.resume()
+                let shouldStart = delegate.attachAndShouldResume(
+                    continuation: continuation,
+                    task: session.dataTask(with: request)
+                )
+                if shouldStart {
+                    delegate.resumeTask()
+                }
             }
         } onCancel: {
             delegate.cancel()
@@ -134,8 +137,9 @@ enum FastFileDownloader {
         let onProgress: @Sendable (Int64, Int64) -> Void
 
         private let lock = NSLock()
-        var continuation: CheckedContinuation<Int64, Error>?
-        weak var task: URLSessionDataTask?
+        private var continuation: CheckedContinuation<Int64, Error>?
+        private weak var task: URLSessionDataTask?
+        private var cancelledBeforeStart = false
 
         private var fileHandle: FileHandle?
         private var currentOffset: Int64
@@ -158,8 +162,35 @@ enum FastFileDownloader {
             self.onProgress = onProgress
         }
 
+        func attachAndShouldResume(continuation: CheckedContinuation<Int64, Error>, task: URLSessionDataTask) -> Bool {
+            let shouldCancelNow: Bool = lock.withLock {
+                if cancelledBeforeStart || Task.isCancelled {
+                    cancelledBeforeStart = true
+                    self.task = nil
+                    return true
+                }
+                self.continuation = continuation
+                self.task = task
+                return false
+            }
+            if shouldCancelNow {
+                task.cancel()
+                continuation.resume(throwing: CancellationError())
+                return false
+            }
+            return true
+        }
+
+        func resumeTask() {
+            lock.withLock { task }?.resume()
+        }
+
         func cancel() {
-            lock.withLock { task }?.cancel()
+            let t: URLSessionDataTask? = lock.withLock {
+                cancelledBeforeStart = true
+                return task
+            }
+            t?.cancel()
         }
 
         private func closeHandle() {
@@ -204,22 +235,51 @@ enum FastFileDownloader {
             let fm = FileManager.default
             do {
                 if http.statusCode == 206 && currentOffset > 0 {
-                    // Server honored Range header: append to existing .part file.
-                    if !fm.fileExists(atPath: partURL.path) {
-                        fm.createFile(atPath: partURL.path, contents: nil)
-                        currentOffset = 0
+                    // Server honored Range header: validate Content-Range and existing .part file.
+                    guard fm.fileExists(atPath: partURL.path) else {
+                        finishError = NSError(
+                            domain: "FastFileDownloader",
+                            code: -2,
+                            userInfo: [NSLocalizedDescriptionKey: "Partial file missing on 206 resume"]
+                        )
+                        completionHandler(.cancel)
+                        return
+                    }
+                    if let contentRange = http.value(forHTTPHeaderField: "Content-Range") {
+                        // Expected format: "bytes <start>-<end>/<total>"
+                        let expectedPrefix = "bytes \(currentOffset)-"
+                        guard contentRange.lowercased().hasPrefix(expectedPrefix) else {
+                            finishError = NSError(
+                                domain: "FastFileDownloader",
+                                code: 416,
+                                userInfo: [NSLocalizedDescriptionKey: "Unexpected Content-Range: \(contentRange)"]
+                            )
+                            completionHandler(.cancel)
+                            return
+                        }
+                        if let slash = contentRange.lastIndex(of: "/"),
+                           let total = Int64(contentRange[contentRange.index(after: slash)...].trimmingCharacters(in: .whitespaces)),
+                           total > 0 {
+                            totalExpectedBytes = total
+                        }
                     }
                     let handle = try FileHandle(forWritingTo: partURL)
                     try handle.seekToEnd()
                     fileHandle = handle
-                    let remaining = http.expectedContentLength > 0 ? http.expectedContentLength : 0
-                    totalExpectedBytes = expectedSize ?? (remaining > 0 ? currentOffset + remaining : currentOffset)
+                    if totalExpectedBytes <= 0 {
+                        let remaining = http.expectedContentLength > 0 ? http.expectedContentLength : 0
+                        totalExpectedBytes = remaining > 0 ? currentOffset + remaining : (expectedSize ?? 0)
+                    }
                 } else {
-                    // Full download (200 OK): overwrite .part from byte 0.
+                    // Full download (200 OK): overwrite .part from byte 0. Prefer real Content-Length.
                     currentOffset = 0
                     fm.createFile(atPath: partURL.path, contents: nil)
                     fileHandle = try FileHandle(forWritingTo: partURL)
-                    totalExpectedBytes = expectedSize ?? (http.expectedContentLength > 0 ? http.expectedContentLength : 0)
+                    if http.expectedContentLength > 0 {
+                        totalExpectedBytes = http.expectedContentLength
+                    } else {
+                        totalExpectedBytes = expectedSize ?? 0
+                    }
                 }
                 completionHandler(.allow)
             } catch {
@@ -265,6 +325,16 @@ enum FastFileDownloader {
                 } else {
                     resumeOnce(with: .failure(error))
                 }
+                return
+            }
+
+            // Verify expected byte length before committing .part -> destinationURL.
+            if totalExpectedBytes > 0 && currentOffset != totalExpectedBytes {
+                resumeOnce(with: .failure(NSError(
+                    domain: "FastFileDownloader",
+                    code: -3,
+                    userInfo: [NSLocalizedDescriptionKey: "Incomplete download (\(currentOffset)/\(totalExpectedBytes) bytes)"]
+                )))
                 return
             }
 

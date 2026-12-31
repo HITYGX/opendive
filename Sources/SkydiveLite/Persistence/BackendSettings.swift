@@ -36,7 +36,7 @@ struct BackendSettings: Sendable {
         let countdown = min(max(d.object(forKey: "highRiskCountdownSeconds") as? Int ?? 3, 1), 10)
         let maskSensitive = d.object(forKey: "maskSensitiveInfo") as? Bool ?? true
         let rawSpokenRate = d.object(forKey: "spokenRate") as? Double ?? 0.5
-        let spokenRate = rawSpokenRate.isFinite ? min(max(rawSpokenRate, 0.1), 1.0) : 0.5
+        let spokenRate = rawSpokenRate.isFinite ? min(max(rawSpokenRate, 0.0), 1.0) : 0.5
         return BackendSettings(
             providerID: d.string(forKey: "modelProvider") ?? "openai",
             endpoint: endpoint ?? (d.string(forKey: "endpoint") ?? "https://api.openai.com/v1"),
@@ -59,6 +59,12 @@ struct BackendSettings: Sendable {
             activeLocalSpeechModelID: d.string(forKey: "activeLocalSpeechModelID") ?? "",
             isEnglish: lang == "en-US"
         )
+    }
+
+    /// Effective bundle ID to capture/inspect when `sharedCaptureSource == "app"`.
+    var effectiveCaptureBundleID: String {
+        guard sharedCaptureSource == "app" else { return "" }
+        return !sharedCaptureApp.isEmpty ? sharedCaptureApp : targetBundleID
     }
 
     var resolvedStepDelaySeconds: TimeInterval {
@@ -116,7 +122,18 @@ enum Keychain {
             kSecAttrAccount as String: acct
         ]
         SecItemDelete(query as CFDictionary)
-        guard !value.isEmpty else { return }
+        guard !value.isEmpty else {
+            // Also delete legacy empty-account OpenAI entry so cleared keys never resurrect.
+            if acct == "openai" {
+                let legacyQuery: [String: Any] = [
+                    kSecClass as String: kSecClassGenericPassword,
+                    kSecAttrService as String: service,
+                    kSecAttrAccount as String: ""
+                ]
+                SecItemDelete(legacyQuery as CFDictionary)
+            }
+            return
+        }
         var insert = query
         insert[kSecValueData as String] = data
         insert[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
