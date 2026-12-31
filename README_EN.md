@@ -11,7 +11,7 @@ Native macOS vision-driven desktop automation assistant
 [![Release](https://img.shields.io/github/v/release/HITYGX/opendive?style=flat-square&color=0A84FF)](https://github.com/HITYGX/opendive/releases/latest)
 [![macOS](https://img.shields.io/badge/macOS-14%2B-111111?style=flat-square&logo=apple)](https://www.apple.com/macos/)
 [![Swift](https://img.shields.io/badge/Swift-5.10%2B-F05138?style=flat-square&logo=swift&logoColor=white)](https://www.swift.org/)
-[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red?style=flat-square)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
 
 </div>
 
@@ -71,4 +71,4 @@ flowchart LR
 
 ## License
 
-Licensed under **[MIT + No Capture License (MITNC-1.1)](LICENSE)**: full MIT permissions (including commercial use) for all non-excluded parties; all rights reserved against AI labs engaging in asymmetric research restriction or VIP gating.
+Licensed under the **[MIT License](LICENSE)**.
