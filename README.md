@@ -4,26 +4,25 @@
 
 # OpenDive
 
-原生 macOS 视觉驱动桌面自动化助手
+懂屏幕、会动手的 macOS 桌面助手
 
 [中文](README.md) · [English](README_EN.md)
 
 [![Release](https://img.shields.io/github/v/release/HITYGX/opendive?style=flat-square&color=0A84FF)](https://github.com/HITYGX/opendive/releases/latest)
 [![macOS](https://img.shields.io/badge/macOS-14%2B-111111?style=flat-square&logo=apple)](https://www.apple.com/macos/)
-[![Swift](https://img.shields.io/badge/Swift-5.10%2B-F05138?style=flat-square&logo=swift&logoColor=white)](https://www.swift.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
 
 </div>
 
 ---
 
-## 核心特性
+## 功能特点
 
-- **常驻悬浮窗**：置顶半透明胶囊，支持文本、按住说话与连续语音输入。
-- **拟人化操作**：120 Hz 贝塞尔平滑鼠标轨迹、自然打字节奏、Dock / Spotlight 启动应用，遵循 macOS 原生光标行为。
-- **观察–执行闭环**：ScreenCaptureKit 截图 + Accessibility 控件树定位，多轮流式规划与验证。
-- **分步语音反馈**：每步操作与完成 / 失败状态实时自然语音播报。
-- **多模型与双语**：支持 OpenAI、Anthropic、Gemini、OpenRouter 及自定义 OpenAI-compatible 端点，API Key 存于 macOS Keychain；支持中英文实时切换。
+- **随时唤起**：常驻置顶悬浮条，支持文字输入、按住说话和连续语音交互。
+- **像人一样操作**：自然移动鼠标、点击、拖拽与输入，随时动一下鼠标就能接管。
+- **实时语音反馈**：每一步操作和任务结果都有清晰语音提示。
+- **记住你的习惯**：自动记住最近任务上下文、你的偏好与常用操作经验。
+- **自由切换模型与语言**：支持 OpenAI、Anthropic、Gemini、OpenRouter 及自定义服务，内置中英文界面。
 
 ## 安装与使用
 
@@ -35,9 +34,7 @@
 xattr -cr "/Applications/OpenDive.app"
 ```
 
-### 源码构建
-
-需要 macOS 14+ 与 Xcode Command Line Tools（Swift 5.10+）：
+### 从源码运行
 
 ```sh
 git clone https://github.com/HITYGX/opendive.git
@@ -46,28 +43,16 @@ cd opendive
 open ".build/OpenDive.app"
 ```
 
-### 系统权限
-
-在「系统设置 → 隐私与安全性」中开启 **屏幕录制**、**辅助功能**（授权后需重启应用）、**麦克风** 与 **语音识别**。
+首次使用请在「系统设置 → 隐私与安全性」中开启 **屏幕录制**、**辅助功能**（授权后重启应用）、**麦克风** 与 **语音识别**。
 
 ## 快捷键
 
 | 快捷键 | 功能 |
 | --- | --- |
-| `⌥ K` | 显示 / 隐藏悬浮窗（执行中按下即停止） |
-| `⌥ V` | 按住说话，松开后自动识别提交 |
+| `⌥ K` | 显示 / 隐藏悬浮条（执行中按下即停止） |
+| `⌥ V` | 按住说话，松开自动识别提交 |
 | `⌥ M` | 切换语音输入 / 连续语音模式 |
-| `Esc` / 移动鼠标 | 停止当前任务或暂停并交还控制权 |
-
-## 工作原理
-
-```mermaid
-flowchart LR
-    A["Observe<br/>ScreenCaptureKit + AX"] --> B["Plan<br/>Vision LLM"]
-    B --> C["Act<br/>120Hz CGEvent / Dock / Spotlight"]
-    C --> D["Speak<br/>Per-step Voice"]
-    C --> A
-```
+| `Esc` / 移动鼠标 | 停止或暂停并交还控制权 |
 
 ## 许可协议
 

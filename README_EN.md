@@ -4,13 +4,12 @@
 
 # OpenDive
 
-Native macOS vision-driven desktop automation assistant
+A macOS desktop assistant that sees your screen and gets things done
 
 [中文](README.md) · [English](README_EN.md)
 
 [![Release](https://img.shields.io/github/v/release/HITYGX/opendive?style=flat-square&color=0A84FF)](https://github.com/HITYGX/opendive/releases/latest)
 [![macOS](https://img.shields.io/badge/macOS-14%2B-111111?style=flat-square&logo=apple)](https://www.apple.com/macos/)
-[![Swift](https://img.shields.io/badge/Swift-5.10%2B-F05138?style=flat-square&logo=swift&logoColor=white)](https://www.swift.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
 
 </div>
@@ -19,13 +18,13 @@ Native macOS vision-driven desktop automation assistant
 
 ## Features
 
-- **Floating Pill**: Always-on-top translucent capsule with text input, push-to-talk, and continuous voice input.
-- **Human-Like Control**: 120 Hz cubic-Bézier cursor trajectories, natural typing cadence, Dock / Spotlight app launching, and native macOS cursor behavior.
-- **Observe–Act Loop**: ScreenCaptureKit screenshots paired with Accessibility tree grounding for streaming multi-turn planning.
-- **Per-Step Voice Feedback**: Real-time spoken narration for each action and completion/failure status.
-- **Multi-Provider & Bilingual**: Works with OpenAI, Anthropic, Gemini, OpenRouter, and custom OpenAI-compatible endpoints (API keys stored in macOS Keychain); instant Chinese/English switching.
+- **Always Ready**: Floating capsule that stays on top, supporting text, push-to-talk, and continuous voice input.
+- **Natural Control**: Smoothly moves the pointer, clicks, drags, and types like a person — move your mouse anytime to take over.
+- **Voice Feedback**: Speaks clear status updates for each step and final results.
+- **Remembers Your Habits**: Keeps track of recent tasks, your preferences, and lessons learned along the way.
+- **Flexible & Bilingual**: Works with OpenAI, Anthropic, Gemini, OpenRouter, and custom endpoints, with live Chinese/English switching.
 
-## Install & Build
+## Install & Run
 
 ### Download Release
 
@@ -35,9 +34,7 @@ Grab `OpenDive-1.0.0-macOS-arm64.dmg` from [GitHub Releases](https://github.com/
 xattr -cr "/Applications/OpenDive.app"
 ```
 
-### Build from Source
-
-Requires macOS 14+ and Xcode Command Line Tools (Swift 5.10+):
+### Run from Source
 
 ```sh
 git clone https://github.com/HITYGX/opendive.git
@@ -46,28 +43,16 @@ cd opendive
 open ".build/OpenDive.app"
 ```
 
-### Permissions
-
-Enable **Screen Recording**, **Accessibility** (restart app after granting), **Microphone**, and **Speech Recognition** in **System Settings → Privacy & Security**.
+On first launch, enable **Screen Recording**, **Accessibility** (restart the app after granting), **Microphone**, and **Speech Recognition** in **System Settings → Privacy & Security**.
 
 ## Shortcuts
 
 | Shortcut | Action |
 | --- | --- |
-| `⌥ K` | Toggle floating pill (stops active task if running) |
-| `⌥ V` | Hold to speak, release to transcribe and submit |
+| `⌥ K` | Toggle floating bar (stops active task if running) |
+| `⌥ V` | Hold to speak, release to submit |
 | `⌥ M` | Toggle voice input / continuous voice mode |
-| `Esc` / Mouse move | Stop task or pause and hand control back |
-
-## How It Works
-
-```mermaid
-flowchart LR
-    A["Observe<br/>ScreenCaptureKit + AX"] --> B["Plan<br/>Vision LLM"]
-    B --> C["Act<br/>120Hz CGEvent / Dock / Spotlight"]
-    C --> D["Speak<br/>Per-step Voice"]
-    C --> A
-```
+| `Esc` / Mouse move | Stop or pause and hand control back |
 
 ## License
 
