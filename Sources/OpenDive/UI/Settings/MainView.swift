@@ -422,12 +422,16 @@ struct MainView: View {
             }
             // Migrate away from removed "local" provider if previously selected
             if !ModelProviderPreset.catalog.contains(where: { $0.id == modelProvider }) {
-                let fallback = ModelProviderPreset.catalog[0]
-                let defaults = UserDefaults.standard
-                modelProvider = fallback.id
-                agent.endpoint = defaults.string(forKey: "providerEndpoint_\(fallback.id)") ?? fallback.defaultEndpoint
-                agent.model = defaults.string(forKey: "providerModel_\(fallback.id)") ?? (fallback.models.first ?? "")
-                agent.apiKey = Keychain.read(account: fallback.id) ?? ""
+                let fallback: ModelProviderPreset = ModelProviderPreset.catalog[0]
+                let defaults: UserDefaults = UserDefaults.standard
+                let fallbackID: String = fallback.id
+                let savedEndpoint: String? = defaults.string(forKey: "providerEndpoint_\(fallbackID)")
+                let savedModel: String? = defaults.string(forKey: "providerModel_\(fallbackID)")
+                let defaultModel: String = fallback.models.first ?? ""
+                modelProvider = fallbackID
+                agent.endpoint = savedEndpoint ?? fallback.defaultEndpoint
+                agent.model = savedModel ?? defaultModel
+                agent.apiKey = Keychain.read(account: fallbackID) ?? ""
             }
             // Sync real on-disk speech models
             let installedSpeech = LocalSpeechModelManager.installedModelIDs()
