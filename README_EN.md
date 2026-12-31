@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="Sources/SkydiveLite/Resources/skydive-lite-app-icon.png" alt="OpenDive" width="88" />
+<img src="Sources/OpenDive/Resources/opendive-app-icon.png" alt="OpenDive" width="88" />
 
 # OpenDive
 
@@ -32,7 +32,7 @@ Native macOS vision-driven desktop automation assistant
 Grab `OpenDive-1.0.0-macOS-arm64.dmg` from [GitHub Releases](https://github.com/HITYGX/opendive/releases/latest) and drag it to `/Applications`. If Gatekeeper blocks first launch:
 
 ```sh
-xattr -cr "/Applications/Skydive Lite.app"
+xattr -cr "/Applications/OpenDive.app"
 ```
 
 ### Build from Source
@@ -43,7 +43,7 @@ Requires macOS 14+ and Xcode Command Line Tools (Swift 5.10+):
 git clone https://github.com/HITYGX/opendive.git
 cd opendive
 ./build-app.sh
-open ".build/Skydive Lite.app"
+open ".build/OpenDive.app"
 ```
 
 ### Permissions

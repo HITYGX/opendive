@@ -1,7 +1,7 @@
 import AppKit
 import Foundation
 
-// In-repo backend regression suite for Skydive Lite.
+// In-repo backend regression suite for OpenDive.
 // Run via: ./scripts/run_backend_tests.sh
 
 enum InputModeOption: String, CaseIterable { case dryRun = "预演", background = "后台", drive = "接管", guide = "引导" }
@@ -579,7 +579,7 @@ struct BackendRegressionRunner {
               "elapsed=\(batchTimes.last! - batchTimes.first!)")
         batchSession.shutdown()
 
-        if let server = ProcessInfo.processInfo.environment["SKYDIVE_PLAN_FIXTURE_URL"] {
+        if let server = ProcessInfo.processInfo.environment["OPENDIVE_PLAN_FIXTURE_URL"] {
             for scenario in ["stream", "partial", "buffered", "legacy", "array", "messageArray", "nested", "rejectOptions", "rejectOptions"] {
                 let config = ProviderConfig(providerID: "local", endpoint: "\(server)/\(scenario)",
                     model: "gpt-6-fixture", apiKey: "", visionDetail: "自动")
@@ -831,9 +831,9 @@ struct BackendRegressionRunner {
 
         check("新聊天误落插件时拒绝点击",
             !ActionExecutor.clickTargetMatches(expected: "新聊天", actualLabels: ["插件", ""]))
-        check("Codex 图标误落 Skydive Lite 或 UU远程时拒绝点击",
-            !ActionExecutor.clickTargetMatches(expected: "Codex", actualLabels: ["Skydive Lite"])
-            && !ActionExecutor.clickTargetMatches(expected: "Skydive Lite", actualLabels: ["UU远程"]))
+        check("Codex 图标误落 OpenDive 或 UU远程时拒绝点击",
+            !ActionExecutor.clickTargetMatches(expected: "Codex", actualLabels: ["OpenDive"])
+            && !ActionExecutor.clickTargetMatches(expected: "OpenDive", actualLabels: ["UU远程"]))
         check("点击目标支持 AX 前缀、大小写及空描述",
             ActionExecutor.clickTargetMatches(expected: "AXButton: 新聊天", actualLabels: ["", "新聊天"])
             && ActionExecutor.clickTargetMatches(expected: "CODEX", actualLabels: ["Codex"])

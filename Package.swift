@@ -2,8 +2,8 @@
 import PackageDescription
 
 let package = Package(
-    name: "SkydiveLite",
+    name: "OpenDive",
     platforms: [.macOS(.v14)],
-    products: [.executable(name: "SkydiveLite", targets: ["SkydiveLite"])],
-    targets: [.executableTarget(name: "SkydiveLite", resources: [.process("Resources")])]
+    products: [.executable(name: "OpenDive", targets: ["OpenDive"])],
+    targets: [.executableTarget(name: "OpenDive", resources: [.process("Resources")])]
 )

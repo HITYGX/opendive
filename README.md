@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="Sources/SkydiveLite/Resources/skydive-lite-app-icon.png" alt="OpenDive" width="88" />
+<img src="Sources/OpenDive/Resources/opendive-app-icon.png" alt="OpenDive" width="88" />
 
 # OpenDive
 
@@ -32,7 +32,7 @@
 前往 [GitHub Releases](https://github.com/HITYGX/opendive/releases/latest) 下载 `OpenDive-1.0.0-macOS-arm64.dmg` 并拖入「应用程序」。首次打开若提示未公证：
 
 ```sh
-xattr -cr "/Applications/Skydive Lite.app"
+xattr -cr "/Applications/OpenDive.app"
 ```
 
 ### 源码构建
@@ -43,7 +43,7 @@ xattr -cr "/Applications/Skydive Lite.app"
 git clone https://github.com/HITYGX/opendive.git
 cd opendive
 ./build-app.sh
-open ".build/Skydive Lite.app"
+open ".build/OpenDive.app"
 ```
 
 ### 系统权限

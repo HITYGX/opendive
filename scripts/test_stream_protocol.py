@@ -75,7 +75,7 @@ if __name__ == "__main__":
             subprocess.run(
                 ["bash", "scripts/run_backend_tests.sh"],
                 cwd=Path(__file__).resolve().parents[1],
-                env={**os.environ, "SKYDIVE_PLAN_FIXTURE_URL": f"http://127.0.0.1:{server.server_port}"},
+                env={**os.environ, "OPENDIVE_PLAN_FIXTURE_URL": f"http://127.0.0.1:{server.server_port}"},
                 check=True,
                 timeout=120,
             )

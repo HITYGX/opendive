@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 VERSION="${1:-$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Info.plist)}"
-APP_NAME="Skydive Lite.app"
+APP_NAME="OpenDive.app"
 APP_SRC=".build/${APP_NAME}"
 DIST_DIR="dist"
 STAGE_DIR="${DIST_DIR}/stage"

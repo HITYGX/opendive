@@ -1,6 +1,6 @@
 # Contributing to OpenDive
 
-感谢你参与 OpenDive (Skydive Lite) 的开发与改进！
+感谢你参与 OpenDive 的开发与改进！
 
 ## 环境要求
 
@@ -11,7 +11,7 @@
 
 ```sh
 ./build-app.sh
-open ".build/Skydive Lite.app"
+open ".build/OpenDive.app"
 ```
 
 打包发布产物（`.dmg` / `.zip` / `SHA256SUMS.txt`）：
@@ -23,8 +23,8 @@ open ".build/Skydive Lite.app"
 ## 目录与架构规范
 
 ```text
-Sources/SkydiveLite/
-├── App/                  # 应用入口、菜单栏与状态协调（SkydiveLiteApp, AgentModel）
+Sources/OpenDive/
+├── App/                  # 应用入口、菜单栏与状态协调（OpenDiveApp, AgentModel）
 ├── UI/
 │   ├── Components/       # 通用设计系统控件（按钮、下拉、滑块、设置行）
 │   ├── FloatingPanel/    # 常驻悬浮窗、全局快捷键与语音状态可视化

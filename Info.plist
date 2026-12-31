@@ -3,12 +3,12 @@
 <plist version="1.0"><dict>
   <key>CFBundleName</key><string>OpenDive</string>
   <key>CFBundleDisplayName</key><string>OpenDive</string>
-  <key>CFBundleIdentifier</key><string>com.codex.SkydiveLite</string>
-  <key>CFBundleExecutable</key><string>SkydiveLite</string>
+  <key>CFBundleIdentifier</key><string>com.opendive.OpenDive</string>
+  <key>CFBundleExecutable</key><string>OpenDive</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>1.0.0</string>
   <key>CFBundleVersion</key><string>1</string>
-  <key>CFBundleIconFile</key><string>SkydiveLite</string>
+  <key>CFBundleIconFile</key><string>OpenDive</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSMicrophoneUsageDescription</key><string>OpenDive 使用麦克风识别你的语音指令。</string>
   <key>NSSpeechRecognitionUsageDescription</key><string>OpenDive 将语音转换成任务文字。</string>

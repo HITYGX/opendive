@@ -1,8 +1,8 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-test_source="$(mktemp /tmp/skydive-download-test.XXXXXX.swift)"
-test_bin="$(mktemp /tmp/skydive-download-test.XXXXXX)"
+test_source="$(mktemp /tmp/opendive-download-test.XXXXXX.swift)"
+test_bin="$(mktemp /tmp/opendive-download-test.XXXXXX)"
 trap 'rm -f "$test_source" "$test_bin"' EXIT
 cat > "$test_source" <<'SWIFT'
 import Foundation
@@ -31,5 +31,5 @@ enum DownloadTelemetryTests {
 
 enum OllamaError: Error { case pullFailed(String) }
 SWIFT
-swiftc Sources/SkydiveLite/Backend/Providers/ModelDownloadTelemetry.swift Sources/SkydiveLite/Backend/Providers/OllamaCreateRequest.swift "$test_source" -o "$test_bin"
+swiftc Sources/OpenDive/Backend/Providers/ModelDownloadTelemetry.swift Sources/OpenDive/Backend/Providers/OllamaCreateRequest.swift "$test_source" -o "$test_bin"
 "$test_bin"

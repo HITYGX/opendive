@@ -2,15 +2,15 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 swift build -c release
-APP=".build/Skydive Lite.app"
+APP=".build/OpenDive.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp .build/release/SkydiveLite "$APP/Contents/MacOS/SkydiveLite"
+cp .build/release/OpenDive "$APP/Contents/MacOS/OpenDive"
 cp Info.plist "$APP/Contents/Info.plist"
-if [ -f "Sources/SkydiveLite/Resources/skydive-lite-about-icon.png" ]; then
-    cp "Sources/SkydiveLite/Resources/skydive-lite-about-icon.png" "$APP/Contents/Resources/"
+if [ -f "Sources/OpenDive/Resources/opendive-about-icon.png" ]; then
+    cp "Sources/OpenDive/Resources/opendive-about-icon.png" "$APP/Contents/Resources/"
 fi
-if [ -f "Sources/SkydiveLite/Resources/SkydiveLite.icns" ]; then
-    cp "Sources/SkydiveLite/Resources/SkydiveLite.icns" "$APP/Contents/Resources/"
+if [ -f "Sources/OpenDive/Resources/OpenDive.icns" ]; then
+    cp "Sources/OpenDive/Resources/OpenDive.icns" "$APP/Contents/Resources/"
 fi
 if [ -d "Resources/VoiceSamples" ]; then
     mkdir -p "$APP/Contents/Resources/VoiceSamples"
