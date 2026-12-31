@@ -311,141 +311,159 @@ struct MainView: View {
     }
 
     var body: some View {
-        HStack(spacing: 0) {
-            sidebarContent
-            Rectangle()
-                .fill(sidebarDivider)
-                .frame(width: 1)
-            detailContent
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(pageBackground)
-        .contentShape(Rectangle())
-        .onTapGesture {
-            if openDropdownID != nil {
-                withAnimation(.easeOut(duration: 0.12)) { openDropdownID = nil }
+        withLifecycleHandlers(
+            HStack(spacing: 0) {
+                sidebarContent
+                Rectangle()
+                    .fill(sidebarDivider)
+                    .frame(width: 1)
+                detailContent
             }
-        }
-        .ignoresSafeArea(.container, edges: .top)
-        .frame(width: 760, height: 520)
-        .fontWeight(textWeight)
-        .preferredColorScheme(preferredColorScheme)
-        .onChange(of: agent.endpoint) { _, value in
-            UserDefaults.standard.set(value, forKey: "endpoint")
-            UserDefaults.standard.set(value, forKey: "providerEndpoint_\(modelProvider)")
-        }
-        .onChange(of: agent.model) { _, value in
-            UserDefaults.standard.set(value, forKey: "model")
-            UserDefaults.standard.set(value, forKey: "providerModel_\(modelProvider)")
-        }
-        .onChange(of: agent.targetBundleID) { _, value in UserDefaults.standard.set(value, forKey: "targetApp") }
-        .onChange(of: agent.apiKey) { _, value in
-            guard !suppressKeychainWrite else { return }
-            let targetProvider = modelProvider
-            keychainSaveTask?.cancel()
-            keychainSaveTask = Task {
-                try? await Task.sleep(for: .milliseconds(300))
-                guard !Task.isCancelled else { return }
-                Keychain.write(value, account: targetProvider)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(pageBackground)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                if openDropdownID != nil {
+                    withAnimation(.easeOut(duration: 0.12)) { openDropdownID = nil }
+                }
             }
-        }
-        .onChange(of: agent.voiceLocaleIdentifier) { _, value in
-            UserDefaults.standard.set(value, forKey: "voiceLocale")
-            SpeechInput.shared.setLocale(value)
-        }
-        .onChange(of: voiceInputDeviceID) { _, _ in
-            if realtimeVoiceEnabled && agent.recording {
-                agent.setRealtimeVoiceInteraction(true)
+            .ignoresSafeArea(.container, edges: .top)
+            .frame(width: 760, height: 520)
+            .fontWeight(textWeight)
+            .preferredColorScheme(preferredColorScheme)
+        )
+    }
+
+    private func withLifecycleHandlers<V: View>(_ content: V) -> some View {
+        let step1 = content
+            .onChange(of: agent.endpoint) { _, value in
+                UserDefaults.standard.set(value, forKey: "endpoint")
+                UserDefaults.standard.set(value, forKey: "providerEndpoint_\(modelProvider)")
             }
-        }
-        .onChange(of: visionDetail) { _, _ in
-            ScreenCaptureRing.shared.warmUp(settings: BackendSettings.current(endpoint: agent.endpoint, model: agent.model, targetBundleID: agent.targetBundleID))
-        }
-        .onChange(of: selection) { _, newSection in
-            if newSection != .voice {
-                VoicePreviewPlayer.shared.stop()
-                playingSampleVoiceID = nil
+            .onChange(of: agent.model) { _, value in
+                UserDefaults.standard.set(value, forKey: "model")
+                UserDefaults.standard.set(value, forKey: "providerModel_\(modelProvider)")
             }
-        }
-        .onChange(of: openDropdownID) { _, newID in
-            if newID == "voiceDevice" {
-                refreshAudioInputDevices()
+            .onChange(of: agent.targetBundleID) { _, value in
+                UserDefaults.standard.set(value, forKey: "targetApp")
             }
-        }
-        .onDisappear {
-            keychainSaveTask?.cancel()
-            Keychain.write(agent.apiKey, account: modelProvider)
-            VoicePreviewPlayer.shared.stop()
-            playingSampleVoiceID = nil
-        }
-        .onChange(of: appearanceMode) { _, mode in
-            applyAppAppearance(mode)
-        }
-        .onReceive(DistributedNotificationCenter.default().publisher(for: Notification.Name("AppleInterfaceThemeChangedNotification"))) { _ in
-            systemIsDark = (UserDefaults.standard.string(forKey: "AppleInterfaceStyle") == "Dark")
-            if appearanceMode == "system" {
-                applyAppAppearance("system")
+            .onChange(of: agent.apiKey) { _, value in
+                guard !suppressKeychainWrite else { return }
+                let targetProvider = modelProvider
+                keychainSaveTask?.cancel()
+                keychainSaveTask = Task {
+                    try? await Task.sleep(for: .milliseconds(300))
+                    guard !Task.isCancelled else { return }
+                    Keychain.write(value, account: targetProvider)
+                }
             }
+            .onChange(of: agent.voiceLocaleIdentifier) { _, value in
+                UserDefaults.standard.set(value, forKey: "voiceLocale")
+                SpeechInput.shared.setLocale(value)
+            }
+        let step2 = step1
+            .onChange(of: voiceInputDeviceID) { _, _ in
+                if realtimeVoiceEnabled && agent.recording {
+                    agent.setRealtimeVoiceInteraction(true)
+                }
+            }
+            .onChange(of: visionDetail) { _, _ in
+                ScreenCaptureRing.shared.warmUp(settings: BackendSettings.current(endpoint: agent.endpoint, model: agent.model, targetBundleID: agent.targetBundleID))
+            }
+            .onChange(of: selection) { _, newSection in
+                if newSection != .voice {
+                    VoicePreviewPlayer.shared.stop()
+                    playingSampleVoiceID = nil
+                }
+            }
+            .onChange(of: openDropdownID) { _, newID in
+                if newID == "voiceDevice" {
+                    refreshAudioInputDevices()
+                }
+            }
+            .onDisappear { handleSettingsDisappear() }
+        return step2
+            .onChange(of: appearanceMode) { _, mode in
+                applyAppAppearance(mode)
+            }
+            .onReceive(DistributedNotificationCenter.default().publisher(for: Notification.Name("AppleInterfaceThemeChangedNotification"))) { _ in
+                systemIsDark = (UserDefaults.standard.string(forKey: "AppleInterfaceStyle") == "Dark")
+                if appearanceMode == "system" {
+                    applyAppAppearance("system")
+                }
+            }
+            .onChange(of: showBuddy) { _, _ in
+                DesktopBuddyOverlay.shared.refreshVisibility()
+            }
+            .onChange(of: followCursorWhenIdle) { _, _ in
+                DesktopBuddyOverlay.shared.refreshVisibility()
+            }
+            .onChange(of: realtimeVoiceEnabled) { _, enabled in
+                agent.setRealtimeVoiceInteraction(enabled)
+            }
+            .onChange(of: voiceRecognitionSource) { _, newValue in
+                handleVoiceRecognitionSourceChange(newValue)
+            }
+            .onAppear { handleSettingsAppear() }
+    }
+
+    private func handleSettingsDisappear() {
+        keychainSaveTask?.cancel()
+        Keychain.write(agent.apiKey, account: modelProvider)
+        VoicePreviewPlayer.shared.stop()
+        playingSampleVoiceID = nil
+    }
+
+    private func handleVoiceRecognitionSourceChange(_ newValue: String) {
+        if newValue == "cloud", openDropdownID == "voiceActiveModel" {
+            openDropdownID = nil
+        } else if newValue == "local", activeLocalSpeechModelID.isEmpty,
+                  let first = LocalSpeechModel.catalog.first(where: { downloadedSpeechModels.contains($0.id) }) {
+            activeLocalSpeechModelID = first.id
         }
-        .onChange(of: showBuddy) { _, _ in
-            DesktopBuddyOverlay.shared.refreshVisibility()
+    }
+
+    private func handleSettingsAppear() {
+        if !["zh-CN", "en-US"].contains(appLanguage) { appLanguage = "zh-CN" }
+        if !["auto", "zh-CN", "en-US"].contains(agent.voiceLocaleIdentifier) { agent.voiceLocaleIdentifier = "auto" }
+        if !PointerSpeedOption.allCases.map(\.rawValue).contains(pointerSpeed) { pointerSpeed = PointerSpeedOption.normal.rawValue }
+        if !["自动", "标准", "高清"].contains(visionDetail) { visionDetail = "自动" }
+        if !(1...10).contains(highRiskCountdownSeconds) { highRiskCountdownSeconds = 3 }
+        let validNeuralIDs = Set(LocalNeuralVoice.catalog.map(\.id))
+        let cleanedDownloaded = downloadedNeuralVoices.intersection(validNeuralIDs)
+        if cleanedDownloaded.isEmpty {
+            downloadedNeuralVoicesCSV = "aoede"
+        } else if cleanedDownloaded.count != downloadedNeuralVoices.count {
+            downloadedNeuralVoicesCSV = cleanedDownloaded.sorted().joined(separator: ",")
         }
-        .onChange(of: followCursorWhenIdle) { _, _ in
-            DesktopBuddyOverlay.shared.refreshVisibility()
+        if spokenVoiceName != "default", !validNeuralIDs.contains(spokenVoiceName) {
+            spokenVoiceName = "default"
         }
-        .onChange(of: realtimeVoiceEnabled) { _, enabled in
-            agent.setRealtimeVoiceInteraction(enabled)
+        // Migrate away from removed "local" provider if previously selected
+        if !ModelProviderPreset.catalog.contains(where: { $0.id == modelProvider }) {
+            let fallback: ModelProviderPreset = ModelProviderPreset.catalog[0]
+            let defaults: UserDefaults = UserDefaults.standard
+            let fallbackID: String = fallback.id
+            let savedEndpoint: String? = defaults.string(forKey: "providerEndpoint_\(fallbackID)")
+            let savedModel: String? = defaults.string(forKey: "providerModel_\(fallbackID)")
+            let defaultModel: String = fallback.models.first ?? ""
+            modelProvider = fallbackID
+            agent.endpoint = savedEndpoint ?? fallback.defaultEndpoint
+            agent.model = savedModel ?? defaultModel
+            agent.apiKey = Keychain.read(account: fallbackID) ?? ""
         }
-        .onChange(of: voiceRecognitionSource) { _, newValue in
-            if newValue == "cloud", openDropdownID == "voiceActiveModel" {
-                openDropdownID = nil
-            } else if newValue == "local", activeLocalSpeechModelID.isEmpty,
-                      let first = LocalSpeechModel.catalog.first(where: { downloadedSpeechModels.contains($0.id) }) {
-                activeLocalSpeechModelID = first.id
-            }
+        // Sync real on-disk speech models
+        let installedSpeech = LocalSpeechModelManager.installedModelIDs()
+        downloadedSpeechModelsCSV = installedSpeech.sorted().joined(separator: ",")
+        if !activeLocalSpeechModelID.isEmpty, !installedSpeech.contains(activeLocalSpeechModelID) {
+            activeLocalSpeechModelID = installedSpeech.sorted().first ?? ""
+            if activeLocalSpeechModelID.isEmpty { voiceRecognitionSource = "cloud" }
         }
-        .onAppear {
-            if !["zh-CN", "en-US"].contains(appLanguage) { appLanguage = "zh-CN" }
-            if !["auto", "zh-CN", "en-US"].contains(agent.voiceLocaleIdentifier) { agent.voiceLocaleIdentifier = "auto" }
-            if !PointerSpeedOption.allCases.map(\.rawValue).contains(pointerSpeed) { pointerSpeed = PointerSpeedOption.normal.rawValue }
-            if !["自动", "标准", "高清"].contains(visionDetail) { visionDetail = "自动" }
-            if !(1...10).contains(highRiskCountdownSeconds) { highRiskCountdownSeconds = 3 }
-            let validNeuralIDs = Set(LocalNeuralVoice.catalog.map(\.id))
-            let cleanedDownloaded = downloadedNeuralVoices.intersection(validNeuralIDs)
-            if cleanedDownloaded.isEmpty {
-                downloadedNeuralVoicesCSV = "aoede"
-            } else if cleanedDownloaded.count != downloadedNeuralVoices.count {
-                downloadedNeuralVoicesCSV = cleanedDownloaded.sorted().joined(separator: ",")
-            }
-            if spokenVoiceName != "default", !validNeuralIDs.contains(spokenVoiceName) {
-                spokenVoiceName = "default"
-            }
-            // Migrate away from removed "local" provider if previously selected
-            if !ModelProviderPreset.catalog.contains(where: { $0.id == modelProvider }) {
-                let fallback: ModelProviderPreset = ModelProviderPreset.catalog[0]
-                let defaults: UserDefaults = UserDefaults.standard
-                let fallbackID: String = fallback.id
-                let savedEndpoint: String? = defaults.string(forKey: "providerEndpoint_\(fallbackID)")
-                let savedModel: String? = defaults.string(forKey: "providerModel_\(fallbackID)")
-                let defaultModel: String = fallback.models.first ?? ""
-                modelProvider = fallbackID
-                agent.endpoint = savedEndpoint ?? fallback.defaultEndpoint
-                agent.model = savedModel ?? defaultModel
-                agent.apiKey = Keychain.read(account: fallbackID) ?? ""
-            }
-            // Sync real on-disk speech models
-            let installedSpeech = LocalSpeechModelManager.installedModelIDs()
-            downloadedSpeechModelsCSV = installedSpeech.sorted().joined(separator: ",")
-            if !activeLocalSpeechModelID.isEmpty, !installedSpeech.contains(activeLocalSpeechModelID) {
-                activeLocalSpeechModelID = installedSpeech.sorted().first ?? ""
-                if activeLocalSpeechModelID.isEmpty { voiceRecognitionSource = "cloud" }
-            }
-            refreshAudioInputDevices()
-            applyAppAppearance(appearanceMode)
-            DesktopBuddyOverlay.shared.attach(agent: agent)
-            if realtimeVoiceEnabled && !agent.recording {
-                agent.setRealtimeVoiceInteraction(true)
-            }
+        refreshAudioInputDevices()
+        applyAppAppearance(appearanceMode)
+        DesktopBuddyOverlay.shared.attach(agent: agent)
+        if realtimeVoiceEnabled && !agent.recording {
+            agent.setRealtimeVoiceInteraction(true)
         }
     }
 
